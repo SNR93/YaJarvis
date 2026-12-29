@@ -13,6 +13,9 @@ const MAX_WIDGETS_PER_PLUGIN: usize = 8;
 const MAX_BLOCKS: usize = 12;
 const MAX_LIST_ITEMS: usize = 16;
 const MAX_ACTIONS: usize = 6;
+const MAX_TABLE_COLUMNS: usize = 8;
+const MAX_TABLE_ROWS: usize = 50;
+const MAX_CHART_POINTS: usize = 60;
 
 fn default_widget_size() -> String {
     "md".into()
@@ -134,6 +137,71 @@ pub fn checked_render(raw: Value) -> Result<Value, String> {
                         "value": value.clamp(0.0, max),
                         "max": max,
                         "hint": bo.get("hint").and_then(Value::as_str).map(|s| clip_str(s, 80)).unwrap_or_default(),
+                        "tone": valid_tone(bo.get("tone").and_then(Value::as_str).unwrap_or("")),
+                    }));
+                }
+                "status" => {
+                    let label = bo.get("label").and_then(Value::as_str).map(|s| clip_str(s, 80)).unwrap_or_default();
+                    let value = bo.get("value").and_then(|v| match v {
+                        Value::String(s) => Some(clip_str(s, 120)),
+                        Value::Number(n) => Some(n.to_string()),
+                        Value::Bool(v) => Some(if *v { "Да".into() } else { "Нет".into() }),
+                        _ => None,
+                    }).unwrap_or_default();
+                    if label.is_empty() || value.is_empty() { continue; }
+                    blocks.push(json!({
+                        "type": "status",
+                        "label": label,
+                        "value": value,
+                        "hint": bo.get("hint").and_then(Value::as_str).map(|s| clip_str(s, 120)).unwrap_or_default(),
+                        "tone": valid_tone(bo.get("tone").and_then(Value::as_str).unwrap_or("")),
+                    }));
+                }
+                "table" => {
+                    let Some(raw_columns) = bo.get("columns").and_then(Value::as_array) else { continue };
+                    let mut columns = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    for column in raw_columns.iter().take(MAX_TABLE_COLUMNS) {
+                        let key = column.get("key").and_then(Value::as_str).unwrap_or("");
+                        let label = column.get("label").and_then(Value::as_str).map(|s| clip_str(s, 80)).unwrap_or_default();
+                        if !valid_id(key) || label.is_empty() || !seen.insert(key.to_owned()) { continue; }
+                        columns.push(json!({"key": key, "label": label}));
+                    }
+                    if columns.is_empty() { continue; }
+                    let mut rows = Vec::new();
+                    if let Some(raw_rows) = bo.get("rows").and_then(Value::as_array) {
+                        for row in raw_rows.iter().take(MAX_TABLE_ROWS) {
+                            let Some(values) = row.as_object() else { continue };
+                            let cells: Vec<Value> = columns.iter().map(|column| {
+                                let key = column["key"].as_str().unwrap_or("");
+                                let value = values.get(key).and_then(|v| match v {
+                                    Value::String(s) => Some(clip_str(s, 120)),
+                                    Value::Number(n) => Some(n.to_string()),
+                                    Value::Bool(v) => Some(if *v { "Да".into() } else { "Нет".into() }),
+                                    _ => None,
+                                }).unwrap_or_default();
+                                json!({"key": key, "value": value})
+                            }).collect();
+                            rows.push(json!({"cells": cells}));
+                        }
+                    }
+                    blocks.push(json!({
+                        "type": "table",
+                        "columns": columns,
+                        "rows": rows,
+                        "empty": bo.get("empty").and_then(Value::as_str).map(|s| clip_str(s, 120)).unwrap_or_default(),
+                    }));
+                }
+                "chart" => {
+                    let Some(raw_points) = bo.get("points").and_then(Value::as_array) else { continue };
+                    let points: Vec<f64> = raw_points.iter().take(MAX_CHART_POINTS)
+                        .filter_map(Value::as_f64).filter(|v| v.is_finite() && v.abs() <= 1.0e12).collect();
+                    if points.len() < 2 { continue; }
+                    blocks.push(json!({
+                        "type": "chart",
+                        "label": bo.get("label").and_then(Value::as_str).map(|s| clip_str(s, 80)).unwrap_or_default(),
+                        "hint": bo.get("hint").and_then(Value::as_str).map(|s| clip_str(s, 120)).unwrap_or_default(),
+                        "points": points,
                         "tone": valid_tone(bo.get("tone").and_then(Value::as_str).unwrap_or("")),
                     }));
                 }
@@ -347,10 +415,17 @@ mod tests {
                 { "type": "stat", "value": "+5°C", "label": "Москва" },
                 { "type": "progress", "label": "Влажность", "value": 64, "max": 100 },
                 { "type": "actions", "items": [{ "label": "Обновить", "action": "refresh", "primary": true }] },
+                { "type": "status", "label": "Связь", "value": "Подключено", "tone": "ok" },
+                { "type": "table", "columns": [{"key":"name","label":"Имя"}], "rows": [{"name":"Миди","secret":"не показывать"}] },
+                { "type": "chart", "label": "За час", "points": [1, 2, 3, "bad", 4] },
                 { "type": "html", "html": "<script>alert(1)</script>" }
             ]
         }))
         .unwrap();
-        assert_eq!(view["blocks"].as_array().unwrap().len(), 3);
+        assert_eq!(view["blocks"].as_array().unwrap().len(), 6);
+        assert_eq!(view["blocks"][3]["type"], "status");
+        assert_eq!(view["blocks"][4]["rows"][0]["cells"][0]["value"], "Миди");
+        assert!(view["blocks"][4]["rows"][0]["cells"].to_string().find("не показывать").is_none());
+        assert_eq!(view["blocks"][5]["points"], json!([1.0, 2.0, 3.0, 4.0]));
     }
 }

@@ -26,13 +26,16 @@
   let rows = $derived(Array.isArray(value) ? value : []);
   let subfields = $derived(Array.isArray(field?.fields) ? field.fields : []);
   let maxItems = $derived(Math.min(200, Math.max(1, Number(field?.max_items) || 200)));
+  let canAdd = $derived(field?.type !== "table" || field?.controls?.add !== false);
+  let canEdit = $derived(field?.type === "table" && field?.controls?.edit !== false);
+  let canDelete = $derived(field?.type !== "table" || field?.controls?.delete !== false);
   let canReorder = $derived(field?.reorder !== false && (Boolean(field?.reorder) || field?.type === "sequence" || field?.type === "repeater"));
   let columns = $derived(
     field?.columns?.length
       ? field.columns
       : subfields
           .filter((f) => !isCollection(f))
-          .slice(0, 3)
+          .slice(0, field?.layout === "inline" ? subfields.length : 3)
           .map((f) => ({ key: f.key, label: f.label || f.key })),
   );
 
@@ -100,11 +103,12 @@
   }
 
   function addRow() {
+    if (!canAdd) return;
     if (rows.length >= maxItems) return;
     const nextRow = createEmptyRow();
     const next = [...clone(rows), nextRow];
     onchange(next);
-    if (field?.type === "table") {
+    if (field?.type === "table" && field?.layout !== "inline" && canEdit) {
       editingIndex = next.length - 1;
       editingRow = normalizeRow(nextRow);
       activeSection = sections[0]?.name || "";
@@ -112,6 +116,7 @@
   }
 
   function removeRow(index) {
+    if (!canDelete) return;
     const next = clone(rows).filter((_, idx) => idx !== index);
     if (editingIndex === index) {
       editingIndex = null;
@@ -134,6 +139,7 @@
   }
 
   function openEdit(index) {
+    if (!canEdit) return;
     editingIndex = index;
     editingRow = normalizeRow(rows[index]);
     activeSection = sections[0]?.name || "";
@@ -264,8 +270,11 @@
   }
 </script>
 
-{#snippet controlFor(sub, val, id, onSet)}
-  {#if isCollection(sub) && depth < 3}
+{#snippet controlFor(sub, val, id, onSet, compact = false)}
+  {#if compact && sub.type === "bool"}
+    <input class={styles.inlineCheck} {id} type="checkbox" checked={Boolean(val)} disabled={field.controls?.edit === false}
+      aria-label={sub.label || sub.key} onchange={(e) => onSet(e.currentTarget.checked)} />
+  {:else if isCollection(sub) && depth < 3}
     <PluginCollection
       field={sub}
       value={Array.isArray(val) ? val : []}
@@ -274,22 +283,23 @@
       onchange={(next) => onSet(next)}
     />
   {:else if sub.type === "select"}
-    <select {id} value={val ?? optionList(sub)[0]?.value ?? ""} onchange={(e) => onSet(e.currentTarget.value)}>
+    <select {id} disabled={compact && field.controls?.edit === false} value={val ?? optionList(sub)[0]?.value ?? ""} onchange={(e) => onSet(e.currentTarget.value)}>
       {#each optionList(sub, val) as option (option.value)}<option value={option.value}>{option.label}</option>{/each}
     </select>
   {:else if sub.type === "bool"}
-    <SettingSelect {id} label={sub.label || sub.key} value={Boolean(val)} onchange={(next) => onSet(next)} />
+    <SettingSelect {id} label={sub.label || sub.key} disabled={compact && field.controls?.edit === false} value={Boolean(val)} onchange={(next) => onSet(next)} />
   {:else if isRangeField(sub)}
     {@const min = Number.isFinite(Number(sub.min)) ? Number(sub.min) : 0}
     {@const max = Number.isFinite(Number(sub.max)) && Number(sub.max) > min ? Number(sub.max) : min + 100}
     {@const step = Number.isFinite(Number(sub.step)) && Number(sub.step) > 0 ? Number(sub.step) : 1}
     {@const cur = Number.isFinite(Number(val)) ? Math.min(max, Math.max(min, Number(val))) : min}
-    <SettingRange {id} label={sub.label || sub.key} {min} {max} {step} value={cur}
+    <SettingRange {id} label={sub.label || sub.key} {min} {max} {step} disabled={compact && field.controls?.edit === false} value={cur}
       format={(v) => `${v}${sub.unit || ""}`} onchange={(next) => onSet(next)} />
   {:else if sub.type === "number"}
     <input
       {id}
       type="number"
+      disabled={compact && field.controls?.edit === false}
       value={val ?? ""}
       oninput={(e) => {
         const raw = e.currentTarget.value;
@@ -301,6 +311,7 @@
     <textarea
       {id}
       rows="3"
+      disabled={compact && field.controls?.edit === false}
       value={val ?? ""}
       oninput={(e) => onSet(e.currentTarget.value)}
     ></textarea>
@@ -316,6 +327,7 @@
       <input
         {id}
         type="text"
+        disabled={compact && field.controls?.edit === false}
         autocomplete="off"
         autocapitalize="off"
         spellcheck="false"
@@ -327,6 +339,7 @@
     <input
       {id}
       type="text"
+      disabled={compact && field.controls?.edit === false}
       autocomplete="off"
       autocapitalize="off"
       spellcheck="false"
@@ -338,6 +351,40 @@
 
 <div id={idPrefix} class={styles.root} data-col-key={field.key} data-col-type={field.type}>
   {#if field.type === "table"}
+    {#if field.layout === "inline"}
+      {#if rows.length}
+        <div class={styles.inlineList} role="list">
+          {#each rows as row, index (index)}
+            <div class={styles.inlineRow} role="listitem" data-col-row={index}>
+              {#each columns as col (col.key)}
+                {@const sub = subfields.find((item) => item.key === col.key)}
+                {@const inlineId = `${idPrefix}-inline${index}-${col.key}`}
+                {#if sub}
+                  <div class={styles.inlineCell}>
+                    <label for={inlineId}>{col.label || sub.label || sub.key}</label>
+                    {@render controlFor(sub, row?.[col.key], inlineId, (v) => updateItemField(index, col.key, v), true)}
+                  </div>
+                {/if}
+              {/each}
+              {#if canReorder || canDelete}
+                <div class={styles.inlineActions}>
+                  {#if canReorder}
+                    <button type="button" class={styles.iconBtn} disabled={index === 0} aria-label="Переместить выше" title="Выше" onclick={() => moveRow(index, -1)}>{@html icon("up")}</button>
+                    <button type="button" class={styles.iconBtn} disabled={index === rows.length - 1} aria-label="Переместить ниже" title="Ниже" onclick={() => moveRow(index, 1)}>{@html icon("down")}</button>
+                  {/if}
+                  {#if canDelete}
+                    <button type="button" class={[styles.iconBtn, styles.danger]} data-col-del={index}
+                      aria-label="Удалить запись" title="Удалить" onclick={() => removeRow(index)}>{@html icon("trash")}</button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {:else}
+        <p class={styles.empty}>Записей пока нет</p>
+      {/if}
+    {:else}
     {#if rows.length}
       <div class={styles.list} role="list">
         {#each rows as row, index (index)}
@@ -381,14 +428,14 @@
                   {@html icon("down")}
                 </button>
               {/if}
-              <button type="button" class={styles.iconBtn} data-col-edit={index}
+              {#if canEdit}<button type="button" class={styles.iconBtn} data-col-edit={index}
                 aria-label="Редактировать запись" title="Редактировать" onclick={() => openEdit(index)}>
                 {@html icon("edit")}
-              </button>
-              <button type="button" class={[styles.iconBtn, styles.danger]} data-col-del={index}
+              </button>{/if}
+              {#if canDelete}<button type="button" class={[styles.iconBtn, styles.danger]} data-col-del={index}
                 aria-label="Удалить запись" title="Удалить" onclick={() => removeRow(index)}>
                 {@html icon("trash")}
-              </button>
+              </button>{/if}
             </div>
           </div>
         {/each}
@@ -435,6 +482,7 @@
         </div>
       </div>
     {/if}
+    {/if}
   {:else}
     {#if rows.length}
       <div class={styles.list} role="list">
@@ -462,10 +510,10 @@
                     {@html icon("down")}
                   </button>
                 {/if}
-                <button type="button" class={[styles.iconBtn, styles.danger]} data-col-del={index}
+                {#if canDelete}<button type="button" class={[styles.iconBtn, styles.danger]} data-col-del={index}
                   aria-label="Удалить элемент" title="Удалить" onclick={() => removeRow(index)}>
                   {@html icon("trash")}
-                </button>
+                </button>{/if}
               </div>
             </div>
             <div class={styles.cardFields}>
@@ -487,7 +535,7 @@
   {/if}
 
   <div class={styles.foot}>
-    <button
+    {#if canAdd}<button
       type="button"
       class="btn sm"
       data-col-add={field.key}
@@ -496,7 +544,7 @@
     >
       {@html icon("plus")}
       {field.add_label || (field.type === "sequence" ? "Добавить шаг" : "Добавить запись")}
-    </button>
+    </button>{/if}
     {#if depth === 0}
       <button
         type="button"

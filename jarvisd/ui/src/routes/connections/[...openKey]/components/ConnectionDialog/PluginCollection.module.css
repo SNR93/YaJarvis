@@ -20,6 +20,58 @@
   min-width: 0;
 }
 
+.inlineList {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+}
+
+.inlineRow {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)) auto;
+  align-items: end;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--soft-line);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--fg) 2.5%, transparent);
+}
+
+.inlineCell {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.inlineCell > label {
+  overflow: hidden;
+  color: var(--fg2);
+  font-size: 11px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inlineCell select,
+.inlineCell input:not([type="checkbox"]) {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.inlineCheck {
+  width: 20px;
+  height: 20px;
+  margin: 0 0 7px;
+  accent-color: var(--acc);
+}
+
+.inlineActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
 .row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

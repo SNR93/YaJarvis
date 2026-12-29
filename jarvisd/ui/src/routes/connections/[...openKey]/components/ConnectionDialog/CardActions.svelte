@@ -2,9 +2,10 @@
   import { onDestroy } from "svelte";
   import { api } from "#helpers/core.js";
 
-  let { id, actions, dynamic = false, settings } = $props();
+  let { id, actions, dynamic = false, settings, allowedIds = null, onDone = null } = $props();
   let panel = $state(null);
-  let visible = $derived(dynamic ? actions.filter(a => panel?.visible?.includes(a.id)) : actions);
+  let visible = $derived((dynamic ? actions.filter(a => panel?.visible?.includes(a.id)) : actions)
+    .filter((action) => !allowedIds || allowedIds.includes(action.id)));
   let revision = 0;
   let loading = false;
   async function refresh() {
@@ -25,8 +26,10 @@
   let value = $state("");
   let message = $state("");
   let busy = $state(false);
+  let job = $state(null);
+  let jobTimer = 0;
   const lifetime = new AbortController();
-  onDestroy(() => lifetime.abort());
+  onDestroy(() => { lifetime.abort(); clearTimeout(jobTimer); });
   $effect(() => {
     if (!dynamic) return;
     void settings;
@@ -36,7 +39,7 @@
   });
 
   async function send(action, step = "", input = "") {
-    if (busy) return;
+    if (busy || job) return;
     if (!step) {
       active = action;
       prompt = null;
@@ -50,8 +53,14 @@
         `/api/plugins/${encodeURIComponent(id)}/actions/${encodeURIComponent(action)}`,
         { step, value: input }, { signal: lifetime.signal });
       prompt = result.prompt ?? null;
-      message = result.message;
+      message = result.message || "";
+      if (result.job) {
+        job = result.job;
+        void pollJob(action, result.job.id);
+        return;
+      }
       value = prompt?.options?.[0]?.value ?? "";
+      if (!prompt) await onDone?.();
     } catch (e) {
       if (!lifetime.signal.aborted) {
         message = e.message;
@@ -62,17 +71,74 @@
       if (!prompt) await refresh();
     }
   }
+
+  async function pollJob(action, jobId) {
+    clearTimeout(jobTimer);
+    if (!job || job.id !== jobId || lifetime.signal.aborted) return;
+    try {
+      const result = await api("POST",
+        `/api/plugins/${encodeURIComponent(id)}/actions/${encodeURIComponent(action)}`,
+        { step: "job-status", value: jobId }, { signal: lifetime.signal });
+      if (!job || job.id !== jobId) return;
+      if (result.job) job = result.job;
+      if (["done", "error", "cancelled"].includes(job?.status)) {
+        const succeeded = job.status === "done";
+        message = result.message || job.message || (job.status === "done" ? "Готово" : "Задача остановлена");
+        job = null;
+        await refresh();
+        if (succeeded) await onDone?.();
+        return;
+      }
+    } catch (e) {
+      if (!lifetime.signal.aborted && job?.id === jobId) {
+        message = e.message;
+        job = null;
+      }
+      return;
+    }
+    jobTimer = setTimeout(() => pollJob(action, jobId), 1500);
+  }
+
+  async function cancelJob() {
+    if (!job?.cancellable || busy) return;
+    const current = job;
+    busy = true;
+    try {
+      const result = await api("POST",
+        `/api/plugins/${encodeURIComponent(id)}/actions/${encodeURIComponent(active)}`,
+        { step: "job-cancel", value: current.id }, { signal: lifetime.signal });
+      if (result.job) job = result.job;
+      if (job && ["done", "error", "cancelled"].includes(job.status)) {
+        const succeeded = job.status === "done";
+        const finalMessage = result.message || job.message || (succeeded ? "Готово" : "Задача остановлена");
+        clearTimeout(jobTimer);
+        job = null;
+        message = finalMessage;
+        if (succeeded) await onDone?.();
+        return;
+      }
+      message = result.message || "Отмена запрошена";
+    } catch (e) { message = e.message; }
+    finally { busy = false; }
+  }
 </script>
 
 <div class="cn-body plg-form" aria-busy={busy}>
   {#if dynamic}<p class="note" role="status">{panel?.message || "Проверяю состояние…"}</p>{/if}
   <div class="row">
     {#each visible as action (action.id)}
-      <button class="btn sm" type="button" disabled={busy} onclick={() => send(action.id)}>{action.label}</button>
+      <button class="btn sm" type="button" disabled={busy || !!job} onclick={() => send(action.id)}>{action.label}</button>
     {/each}
   </div>
   {#if message || busy}
     <p class="note" role="status">{busy ? "Подождите…" : message}</p>
+  {/if}
+  {#if job}
+    <div class="note" role="status" aria-live="polite">
+      <p>{job.message || (job.status === "queued" ? "В очереди…" : "Выполняется…")}</p>
+      {#if job.progress != null}<progress max="100" value={job.progress}></progress>{/if}
+      {#if job.cancellable}<button class="btn sm ghost" type="button" disabled={busy} onclick={cancelJob}>Отменить</button>{/if}
+    </div>
   {/if}
   {#if prompt}
     <form class="f" onsubmit={(e) => { e.preventDefault(); send(active, prompt.step, value); }}>

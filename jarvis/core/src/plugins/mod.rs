@@ -107,6 +107,15 @@ pub struct SettingColumn {
     pub label: String,
 }
 
+/// Управление строками таблицы. Отсутствующие параметры сохраняют старое поведение.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TableControls {
+    pub add: Option<bool>,
+    pub edit: Option<bool>,
+    pub delete: Option<bool>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Setting {
@@ -133,6 +142,11 @@ pub struct Setting {
     pub option_ids: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<SettingColumn>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controls: Option<TableControls>,
+    /// Раскладка редактирования строк таблицы: пусто — штатный редактор, inline — поля в строке.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub layout: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<Setting>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -257,6 +271,12 @@ fn validate_settings(fields: &[Setting], depth: usize) -> Result<(), String> {
         }
         if !seen.insert(s.key.as_str()) {
             return Err(format!("settings: повторяющийся ключ «{}»", s.key));
+        }
+        if s.controls.is_some() && s.kind != "table" {
+            return Err(format!("settings: controls доступны только для table («{}»)", s.key));
+        }
+        if !s.layout.is_empty() && (s.kind != "table" || s.layout != "inline") {
+            return Err(format!("settings: layout должен быть inline и доступен только для table («{}»)", s.key));
         }
         match s.kind.as_str() {
             "" | "text" | "bool" | "number" | "textarea" => {}
@@ -682,6 +702,7 @@ impl Manifest {
         }
         card::validate(&self.actions)?;
         widget::validate(&self.widgets)?;
+        page::validate(&self.pages)?;
         validate_settings(&self.settings, 0)?;
         self.validate_realtime()?;
         if self.name.trim().is_empty() {
@@ -3085,6 +3106,18 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(m.validate(), Ok(()));
+
+        let mut custom_controls = m.clone();
+        custom_controls.settings[0].controls = Some(TableControls {
+            add: Some(false),
+            edit: Some(true),
+            delete: Some(false),
+        });
+        assert_eq!(custom_controls.validate(), Ok(()));
+        custom_controls.settings[0].layout = "inline".into();
+        assert_eq!(custom_controls.validate(), Ok(()));
+        custom_controls.settings[0].kind = "repeater".into();
+        assert!(custom_controls.validate().unwrap_err().contains("только для table"));
 
         // Missing fields on table is rejected.
         let mut bad = m.clone();

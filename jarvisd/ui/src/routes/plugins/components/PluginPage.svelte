@@ -11,6 +11,7 @@
   import PluginName from "./PluginName.svelte";
   import PluginAccess from "#components/PluginAccess.svelte";
   import PluginNotes from "#components/PluginNotes.svelte";
+  import PluginPages from "./PluginPages.svelte";
 
   let { plugin, services, panel } = $props();
   let item = $derived(plugin.item);
@@ -174,6 +175,10 @@
 </section>
 
 <PluginSettings plugin={item.x} services={plugin.services} inline />
+{#if installed.running && installed.pages?.length}
+  <PluginPages id={installed.id} pages={installed.pages} actions={installed.actions || []}
+    dynamic={installed.provides?.includes("panel_state")} />
+{/if}
 
 {#if access?.access?.length || access?.found?.length}
   <section class="sec">

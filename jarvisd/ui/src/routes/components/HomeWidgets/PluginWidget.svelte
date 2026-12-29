@@ -112,6 +112,22 @@
           </div>
         {:else if b.type === "text"}
           <p class:muted={b.muted} class="pw-text">{b.text}</p>
+        {:else if b.type === "status"}
+          <div class={["pw-stat", b.tone]}>
+            <b>{b.value}</b><span>{b.label}</span>{#if b.hint}<small>{b.hint}</small>{/if}
+          </div>
+        {:else if b.type === "table"}
+          <div class="pw-table">
+            {#if b.rows?.length}
+              <table><thead><tr>{#each b.columns as col (col.key)}<th>{col.label}</th>{/each}</tr></thead>
+                <tbody>{#each b.rows as row, i (i)}<tr>{#each b.columns as col (col.key)}<td>{row.cells.find((cell) => cell.key === col.key)?.value ?? ""}</td>{/each}</tr>{/each}</tbody>
+              </table>
+            {:else}<p class="muted">{b.empty || "Нет данных"}</p>{/if}
+          </div>
+        {:else if b.type === "chart"}
+          {@const points = b.points || []}
+          {@const maxValue = Math.max(1, ...points.map((point) => Number(point)))}
+          <div class="pw-chart"><span>{b.label}</span><div>{#each points as point, i (i)}<i title={`${i + 1}: ${point}`} style={`height:${Math.max(3, Number(point) / maxValue * 100)}%`}></i>{/each}</div>{#if b.hint}<small>{b.hint}</small>{/if}</div>
         {/if}
       {/each}
     </div>
@@ -162,6 +178,13 @@
   .pw-acts { display: flex; flex-wrap: wrap; gap: 6px; }
   .pw-acts .btn { flex: 1 1 auto; justify-content: center; }
   .pw-text { margin: 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+  .pw-table { max-width: 100%; overflow: auto; }
+  .pw-table table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .pw-table th, .pw-table td { text-align: left; padding: 5px 7px; border-bottom: 1px solid var(--soft-line); }
+  .pw-chart { display: grid; gap: 5px; font-size: 12px; }
+  .pw-chart > div { height: 72px; display: flex; align-items: end; gap: 3px; }
+  .pw-chart i { flex: 1; background: var(--acc); border-radius: 3px 3px 0 0; }
+  .pw-chart small { color: var(--fg2); }
 
   @container (max-width: 210px) {
     .pw-head small { display: none; }

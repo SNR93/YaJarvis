@@ -57,16 +57,43 @@ struct Reply {
     visible: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt: Option<Prompt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job: Option<Job>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Job {
+    id: String,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<u8>,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    cancellable: bool,
 }
 
 fn checked_reply(value: Value) -> Result<Value, String> {
     let bad = || "Некорректный ответ действия плагина".to_owned();
     let reply: Reply = serde_json::from_value(value).map_err(|_| bad())?;
-    if reply.message.chars().count() > 500 || (reply.prompt.is_none() && reply.message.trim().is_empty()) {
+    if reply.message.chars().count() > 500
+        || (reply.prompt.is_none() && reply.job.is_none() && reply.message.trim().is_empty())
+        || (reply.prompt.is_some() && reply.job.is_some())
+    {
         return Err(bad());
     }
     if let Some(ids) = &reply.visible
         && (ids.len() > 16 || ids.iter().any(|id| !valid_id(id)))
+    {
+        return Err(bad());
+    }
+    if let Some(job) = &reply.job
+        && (!valid_id(&job.id)
+            || !matches!(job.status.as_str(), "queued" | "running" | "done" | "error" | "cancelled")
+            || job.progress.is_some_and(|progress| progress > 100)
+            || job.message.chars().count() > 200
+            || (matches!(job.status.as_str(), "done" | "error" | "cancelled") && job.cancellable))
     {
         return Err(bad());
     }
@@ -125,6 +152,10 @@ mod tests {
         assert!(checked_reply(prompt("select", choices.clone())).is_ok());
         assert!(checked_reply(prompt("select", json!([]))).is_err());
         assert!(checked_reply(prompt("password", choices)).is_err());
+        assert!(checked_reply(json!({"job":{"id":"scan-1","status":"running","progress":42,"cancellable":true}})).is_ok());
+        assert!(checked_reply(json!({"job":{"id":"scan-1","status":"running","progress":101}})).is_err());
+        assert!(checked_reply(json!({"job":{"id":"../scan","status":"running"}})).is_err());
+        assert!(checked_reply(json!({"job":{"id":"scan-1","status":"done","cancellable":true}})).is_err());
         assert!(checked_reply(json!({"prompt":{"step":"pin","type":"password","label":"PIN"}})).is_ok());
         assert!(checked_reply(prompt("html", json!([]))).is_err());
         assert!(checked_reply(json!({"message":"OK", "visible":["../reset"]})).is_err());

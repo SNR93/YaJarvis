@@ -7,6 +7,7 @@ export function livePage(installed, draft) {
   let view = $state.raw(null);
   let error = $state("");
   let values = $state.raw({});
+  let errors = $state.raw({});
   let timer = 0;
   let turn = 0;
   let asked = "";
@@ -21,6 +22,7 @@ export function livePage(installed, draft) {
   function show(page) {
     view = page;
     values = Object.fromEntries(Object.entries(page?.fields || {}).filter(([, f]) => "value" in f).map(([key, f]) => [key, f.value]));
+    errors = page?.errors && typeof page.errors === "object" ? page.errors : {};
     // Свою же подстановку назад не спрашиваем, иначе плагин и панель ходили бы по кругу.
     before = { ...current(), ...values };
     asked = JSON.stringify([before, installed().values]);
@@ -41,6 +43,7 @@ export function livePage(installed, draft) {
   return {
     get error() { return error; },
     get values() { return values; },
+    get errors() { return errors; },
     fields: (declared) => mergeFields(declared, view?.fields),
     /** Поля или сохранённые настройки изменились. Пока человек печатает, ждём паузы. */
     watch(text, saved) {

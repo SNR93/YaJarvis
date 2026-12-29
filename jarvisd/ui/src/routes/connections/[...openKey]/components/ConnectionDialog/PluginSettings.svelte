@@ -166,6 +166,12 @@
     }
     return Object.is(value, initial) ? [] : [[key, value]];
   })));
+  let invalidRequired = $derived(visible.some((field) => {
+    if (!neededFor(field, draft)) return false;
+    if (field.type === "password") return !installed?.values?.[field.key] && !String(draft[field.key] || "").trim();
+    const value = draft[field.key];
+    return value == null || (typeof value === "string" && !value.trim()) || (Array.isArray(value) && value.length === 0);
+  }));
 
   async function save() {
     if (saving || !Object.keys(changes).length) return;
@@ -211,11 +217,11 @@
 {#snippet fieldControl(field, id)}
   {@const value = installed.values?.[field.key]}
   {#if field.type === "text" && field.options_source === "time"}
-    <input {id} type="time" required data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+    <input {id} type="time" required={field.required} disabled={field.disabled} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
   {:else if field.type === "text" && field.options_source === "assistant_profiles"}
     {@const profiles = $speaker?.profiles || []}
     {@const current = draft[field.key]}
-    <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+    <select {id} disabled={field.disabled} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
       <option value="">Активный ассистент</option>
       {#if current && !profiles.some(p => p.id === current)}
         {@const named = profiles.find(p => p.name.toLowerCase() === current.trim().toLowerCase())}
@@ -227,7 +233,7 @@
     </select>
   {:else if field.type === "text" && field.options_source === "wake_profiles"}
     {@const current = draft[field.key]}
-    <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+    <select {id} data-k={field.key} data-type={field.type} disabled={field.disabled} bind:value={draft[field.key]}>
       <option value="">Выключено</option>
       {#if current && !wakeWords.some(([phrase]) => phrase === current)}
         <option value={current} disabled>{current} — не найдено</option>
@@ -258,25 +264,25 @@
       {/if}
     {:else if !wakeWords.length}<small>Добавьте слово в плагине «Обучение слова».</small>{/if}
   {:else if field.type === "select"}
-    <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+    <select {id} disabled={field.disabled} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
       {#each optionList(field, draft[field.key]) as option (option.value)}<option value={option.value}>{option.label}</option>{/each}
     </select>
   {:else if field.type === "textarea"}
-    <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
+    <textarea {id} rows="4" disabled={field.disabled} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
   {:else if field.type === "password"}
     <input {id} type="password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
-      data-k={field.key} data-type={field.type}
+      disabled={field.disabled} data-k={field.key} data-type={field.type}
       placeholder={value ? "задан — пусто, чтобы не менять" : "ключ или токен"} bind:value={draft[field.key]}>
   {:else if isRangeField(field)}
     {@const bounds = rangeBounds(field)}
-    <SettingRange {id} label={field.label || field.key} min={bounds.min} max={bounds.max} step={bounds.step}
+    <SettingRange {id} label={field.label || field.key} min={bounds.min} max={bounds.max} step={bounds.step} disabled={field.disabled}
       value={rangeValue(field, draft[field.key])}
       format={(v) => `${v}${field.unit || ""}`}
       onchange={(next) => { draft[field.key] = next; }} />
   {:else if field.type === "number"}
-    <input {id} type="number" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+    <input {id} type="number" disabled={field.disabled} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
   {:else}
-    <input {id} type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+    <input {id} type="text" disabled={field.disabled} autocomplete="off" autocapitalize="off" spellcheck="false" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
   {/if}
 {/snippet}
 
@@ -286,7 +292,7 @@
     <label for={id}>{field.label || field.key}{neededFor(field, draft) ? " *" : ""}</label>
     {#if field.type === "bool"}
       <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
-        onchange={(next) => { draft[field.key] = next; }} />
+        disabled={field.disabled} onchange={(next) => { draft[field.key] = next; }} />
     {:else if isCollection(field.type)}
       <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
         onchange={(next) => { draft[field.key] = next; }} />
@@ -294,6 +300,7 @@
       {@render fieldControl(field, id)}
     {/if}
     {#if field.hint}<small>{field.hint}</small>{/if}
+    {#if field.error || live.errors[field.key]}<small class="err" role="alert">{field.error || live.errors[field.key]}</small>{/if}
   </div>
 {/snippet}
 
@@ -360,7 +367,7 @@
         {#if Object.keys(changes).length}
           <div class="f">
             <label for="pl-save">Есть несохранённые изменения</label>
-            <button id="pl-save" class="btn primary save" type="button" data-pl-save={installed.id} disabled={saving} onclick={save}>Сохранить</button>
+            <button id="pl-save" class="btn primary save" type="button" data-pl-save={installed.id} disabled={saving || invalidRequired || Object.keys(live.errors).length > 0} onclick={save}>Сохранить</button>
           </div>
         {/if}
       </div>
@@ -412,7 +419,7 @@
       {/each}
     </div>
     <div class="row"><span class="spacer"></span><button class="btn primary save" type="button"
-      data-pl-save={installed.id} disabled={saving || !Object.keys(changes).length} onclick={save}>Сохранить</button></div>
+      data-pl-save={installed.id} disabled={saving || invalidRequired || !Object.keys(changes).length || Object.keys(live.errors).length > 0} onclick={save}>Сохранить</button></div>
   {/if}
   {#if live.error}<p class="note bad" role="status">{live.error}</p>{/if}
   {#if services.length}

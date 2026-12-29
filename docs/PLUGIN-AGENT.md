@@ -87,7 +87,11 @@
   ],
   "actions": [
     { "id": "test-connection", "label": "Проверить связь" }
-  ]
+  ],
+  "pages": [
+    { "id": "devices", "title": "Устройства", "group": "Управление", "icon": "home" }
+  ],
+  "live_page": true
 }
 ```
 
@@ -115,6 +119,7 @@
   - `puzzle`, `shield`, `cloud`, `wifi`, `home`, `bolt`, `music`, `radio`, `mic`, `speaker`, `voice`, `moon`, `heart`, `search`, `tune`, `link`, `list`, `refresh`, `play`, `done`.
   - **Своя иконка (`0.11.2+`):** `"icon": "icon.svg"` — файл в корне ZIP, имя `[a-z0-9_-]{1,32}.svg`, до **16 КБ**. Панель рисует её одним цветом (цвет текста карточки) через CSS-маску, поэтому важна только форма: `viewBox="0 0 24 24"`, контур без заливки, `stroke="#000"`, `stroke-width="1.5"`, `stroke-linecap="round"`, `stroke-linejoin="round"`, поля ~2 px, как у встроенных иконок. Запрещены `<script>`, атрибуты `on*=`, `javascript:`, `<foreignObject>`, `<iframe>`, `<!ENTITY>`/`<!DOCTYPE>` и внешние ссылки (`href="http…"`, `url(http…)`): такой пакет не установится. В каталоге до установки показывается `puzzle`.
 - `live_page` (`true`, `0.11.9+`): плагин сам дополняет страницу своих настроек. Нужна функция `page_render`, подробности ниже, в разделе «Живая страница плагина».
+- `pages`: до 16 дополнительных вкладок плагина. У каждой уникальный `id` по правилам идентификатора действия, обязательный `title` до 80 символов, необязательные `group` до 80 и `icon`. Страница рендерится тем же `page_render`; её ID приходит в `req.page`. HTML и JavaScript от плагина не исполняются.
 - `widgets`: виджеты для главной страницы панели, до восьми. Объявление, функции `widget_render` и `widget_action` и готовый пример — в [WIDGETS.md](WIDGETS.md).
 - `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `local_stt`, `tts`, `music`, `realtime`, `panel_state`, `dialog_answer` (`realtime` — только Rust с `api: 2`, `0.11.2+`; `panel_state` и `dialog_answer` — только Rust с `api: 2`, `0.11.9+`). (`local_stt` — только для локального/LAN STT-распознавателя; НЕ указывай `vpn`, `youtube`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome`.)
 - `permissions` (для Lua): массив из `led.rgb` (см. описание нового API ниже), `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`, а с `0.11.2+` ещё `plugins`, `spectrum`, `udp`, с `0.11.6+` ещё `dialog`, с `0.11.9+` ещё `dialog.start` и `dialog.prompt` (разговор первым, см. ниже). Для Rust `api: 2` в `permissions` указывают `plugins`, `spectrum`, `say`, `dialog`, `dialog.start`, `dialog.prompt`, `dialog.listen`, `dialog.rephrase`, `dialog.context`, `dialog.complete`, `network` — права обратных вызовов (для записи RGB нужно отдельное `led.rgb`; `network` возвращает маршрут `«Плагины»`: `{}` напрямую, `{socks,user,pass}` через VPN или `{error}`).
@@ -342,6 +347,15 @@ return {
 
 ```lua
 page_render = function(req)
+  if req.page == "devices" then
+    return {
+      title = "Устройства",
+      blocks = {
+        { type = "status", label = "Шлюз", value = "Подключён", tone = "ok" },
+        { type = "actions", items = { { label = "Обновить список", action = "refresh" } } },
+      },
+    }
+  end
   local cities = jarvis.json.read("cities.json") or {}   -- { { "id": "msk", "name": "Москва" }, ... }
   local options = {}
   for _, c in ipairs(cities) do options[#options + 1] = { value = c.id, label = c.name } end
@@ -355,10 +369,24 @@ end
   - `label`, `hint`, `unit`, `min`, `max`, `step`, `hidden = true`;
   - `value` — подставить значение в поле. Сохранит его человек кнопкой. Для `password` не действует;
   - `fields` — то же для полей внутри `table`, `repeater` и `sequence`.
+- `fields[ключ].error` показывает динамическую ошибку рядом с полем; `disabled` и `required` включают/выключают поле и его обязательность. `errors` на верхнем уровне — объект `ключ: сообщение` для общих ошибок поля. Сообщения ограничены 200 символами; панель блокирует сохранение, пока есть `errors`.
+- Для таблицы можно выбрать `layout: "inline"`: поля каждой записи располагаются рядом в одной строке и редактируются сразу. Без `layout` остаётся штатный редактор с кнопкой изменения записи.
+- Кнопки таблицы настраиваются отдельно через `controls`: `{"add": false, "edit": false, "delete": false}`. Неуказанные значения сохраняют прежнее поведение. В режиме `inline` `edit: false` делает поля строки доступными только для просмотра. Импорт/экспорт JSON и сортировка строк настраиваются отдельно.
+- Пример строки-сопоставления с двумя списками и подтверждением: `{"key":"links","type":"table","layout":"inline","fields":[{"key":"account","label":"Аккаунт музыки","type":"select"},{"key":"person","label":"Человек","type":"select"},{"key":"confirmed","label":"Подтверждено","type":"bool"}]}`. В `page_render` передавай варианты в `fields.links.fields.account.options` и `fields.links.fields.person.options`. Плагин может строить их из аккаунтов и людей, которых уже знает.
+- Если в `req.page` пришёл ID дополнительной вкладки, верни `title`, `subtitle` и типизированные `blocks`. Поддерживаются блоки `stat`, `list`, `progress`, `toggle`, `actions`, `text`, `status`, `table`, `chart`; формат и пределы описаны в [WIDGETS.md](WIDGETS.md). В `actions` указывай только ID из `plugin.json`.
 - `min` и `max` меняют только ползунок на странице. При сохранении ядро проверяет границы из `plugin.json`.
 - Не ходи в сеть на каждый вызов: запомни ответ и обновляй по таймеру.
 - Rust: тот же запрос `"panel.page.render"`.
 - Готовый пример, где списки зависят друг от друга: [`plugins/examples/lua-recipes`](../plugins/examples/lua-recipes).
+
+Долгую операцию действие может вернуть как задачу, чтобы панель показывала ход и дала отмену:
+
+```lua
+return { job = { id = "scan-devices", status = "running", progress = 35,
+  message = "Проверяю устройства", cancellable = true } }
+```
+
+`status`: `queued`, `running`, `done`, `error` или `cancelled`; `progress` — целое 0–100. Панель опрашивает тот же action с `step = "job-status"` и `value = id`; для отмены отправляет `step = "job-cancel"`. Плагин отвечает актуальным объектом `job`. Хранилище и выполнение задачи остаются ответственностью плагина; ядро проверяет и ограничивает форму ответа.
 
 ### Контракты провайдеров (если указаны в `provides`)
 - `"llm"` -> `chat(req)`: `req = { messages, model, tools }`; вернуть строку или `{ text = "", tool_calls = { { id = "call_1", name = "...", arguments = "{...}" } } }`.

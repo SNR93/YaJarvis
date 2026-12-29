@@ -1,6 +1,6 @@
 //! Живая страница плагина: плагин на ходу подставляет в свои настройки варианты, подсказки и значения.
 //! Рисует всё панель, разметку плагин не присылает.
-use super::{Host, Runtime, Setting};
+use super::{Host, Page, Runtime, Setting, valid_id};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -12,10 +12,29 @@ pub const REQUEST_MAX: usize = 300 * 1024;
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Request {
+    /// Пусто для живых настроек; иначе ID вкладки из plugin.json.
+    page: String,
     /// Что сейчас стоит в полях, даже если человек ещё не сохранил.
     values: Map<String, Value>,
     /// Какое поле только что поменяли.
     changed: String,
+}
+
+pub(super) fn validate(pages: &[Page]) -> Result<(), String> {
+    if pages.len() > 16 {
+        return Err("В plugin.json допускается не больше 16 страниц плагина".into());
+    }
+    for (index, page) in pages.iter().enumerate() {
+        if !valid_id(&page.id) || page.title.trim().is_empty() || page.title.chars().count() > 80
+            || page.group.chars().count() > 80
+        {
+            return Err(format!("Некорректная страница плагина «{}»", page.id));
+        }
+        if pages[..index].iter().any(|other| other.id == page.id) {
+            return Err(format!("Повторяющийся ID страницы плагина «{}»", page.id));
+        }
+    }
+    Ok(())
 }
 
 fn text(v: Option<&Value>, max: usize) -> Option<String> {
@@ -45,13 +64,15 @@ fn fields(declared: &[Setting], raw: &Value) -> Map<String, Value> {
     for s in declared {
         let Some(given) = raw.get(&s.key).and_then(Value::as_object) else { continue };
         let mut field = Map::new();
-        for (key, max) in [("label", 120), ("hint", 400), ("unit", 16)] {
+        for (key, max) in [("label", 120), ("hint", 400), ("unit", 16), ("error", 200)] {
             if let Some(v) = text(given.get(key), max) { field.insert(key.into(), v.into()); }
+        }
+        for key in ["hidden", "disabled", "required"] {
+            if let Some(v) = given.get(key).and_then(Value::as_bool) { field.insert(key.into(), v.into()); }
         }
         for key in ["min", "max", "step"] {
             if let Some(v) = given.get(key).filter(|v| v.is_number()) { field.insert(key.into(), v.clone()); }
         }
-        if let Some(hidden) = given.get("hidden").and_then(Value::as_bool) { field.insert("hidden".into(), hidden.into()); }
         if s.kind == "select" && let Some(list) = given.get("options") {
             field.insert("options".into(), options(list).into());
         }
@@ -72,26 +93,64 @@ fn fields(declared: &[Setting], raw: &Value) -> Map<String, Value> {
     out
 }
 
-fn checked(declared: &[Setting], raw: Value) -> Result<Value, String> {
+fn checked(declared: &[Setting], actions: &[super::card::CardAction], raw: Value) -> Result<Value, String> {
     if !raw.is_null() && !raw.is_object() {
         return Err("Страница плагина должна быть таблицей".into());
     }
-    Ok(json!({"fields": fields(declared, &raw["fields"])}))
+    let mut result = json!({"fields": fields(declared, &raw["fields"])});
+    let mut errors = Map::new();
+    if let Some(raw_errors) = raw.get("errors").and_then(Value::as_object) {
+        for field in declared {
+            if let Some(message) = text(raw_errors.get(&field.key), 200).filter(|s| !s.is_empty()) {
+                errors.insert(field.key.clone(), message.into());
+            }
+        }
+    }
+    result["errors"] = errors.into();
+
+    let checked = super::widget::checked_render(json!({"blocks": raw["blocks"]}))?;
+    let allowed: std::collections::HashSet<&str> = actions.iter().map(|action| action.id.as_str()).collect();
+    let mut blocks = checked["blocks"].as_array().cloned().unwrap_or_default();
+    for block in &mut blocks {
+        if block["type"] == "actions" {
+            if let Some(items) = block["items"].as_array_mut() {
+                items.retain(|item| item["action"].as_str().is_some_and(|id| allowed.contains(id)));
+            }
+        }
+    }
+    blocks.retain(|block| block["type"] != "actions" || block["items"].as_array().is_some_and(|items| !items.is_empty()));
+    result["blocks"] = blocks.into();
+    for key in ["title", "subtitle"] {
+        if let Some(value) = text(raw.get(key), if key == "title" { 80 } else { 160 }) {
+            result[key] = value.into();
+        }
+    }
+    Ok(result)
 }
 
 impl Host {
     pub async fn plugin_page(&self, id: &str, request: Request) -> Result<Value, String> {
-        let (runtime, declared) = {
+        let (runtime, declared, actions) = {
             let g = self.inner.lock().unwrap();
             let plugin = g.plugins.get(id).ok_or("Плагин не установлен")?;
-            if !plugin.manifest.live_page {
+            if request.page.is_empty() && !plugin.manifest.live_page {
                 return Err("Плагин не меняет свою страницу".into());
             }
-            (plugin.rt.clone().ok_or("Плагин не запущен")?, plugin.manifest.settings.clone())
+            if !request.page.is_empty() && !plugin.manifest.pages.iter().any(|page| page.id == request.page) {
+                return Err("Страница не объявлена плагином".into());
+            }
+            (
+                plugin.rt.clone().ok_or("Плагин не запущен")?,
+                plugin.manifest.settings.clone(),
+                plugin.manifest.actions.clone(),
+            )
         };
         let mut values = request.values;
         values.retain(|key, _| declared.iter().any(|s| s.key == *key && s.kind != "password"));
         let mut params = json!({"values": values});
+        if !request.page.is_empty() {
+            params["page"] = request.page.into();
+        }
         if !request.changed.is_empty() {
             params["changed"] = request.changed.into();
         }
@@ -101,7 +160,7 @@ impl Host {
             Runtime::Lua(p) => p.page(params).await?,
             _ => return Err("Этот тип плагина не поддерживает живую страницу".into()),
         };
-        checked(&declared, raw)
+        checked(&declared, &actions, raw)
     }
 }
 
@@ -117,10 +176,11 @@ mod tests {
             {"key": "volume", "type": "range", "min": 0, "max": 10},
             {"key": "rows", "type": "table", "fields": [{"key": "room", "type": "select"}]},
         ])).unwrap();
-        let page = checked(&declared, json!({
+        let page = checked(&declared, &[], json!({
             "html": "<b>",
+            "errors": {"city": "Нужно выбрать город", "unknown": "Не показывать"},
             "fields": {
-                "city": {"options": ["Москва", {"value": 7, "label": "Казань"}, "Москва", {"label": "без значения"}, null], "value": "Москва", "evil": 1},
+                "city": {"options": ["Москва", {"value": 7, "label": "Казань"}, "Москва", {"label": "без значения"}, null], "value": "Москва", "required": true, "disabled": false, "evil": 1},
                 "token": {"value": "секрет", "hint": "Где взять"},
                 "volume": {"max": 5, "value": "много"},
                 "rows": {"value": {}, "fields": {"room": {"options": ["Кухня"]}, "none": {}}},
@@ -128,14 +188,26 @@ mod tests {
             },
         })).unwrap();
         assert_eq!(page, json!({"fields": {
-            "city": {"options": [{"value": "Москва", "label": "Москва"}, {"value": "7", "label": "Казань"}], "value": "Москва"},
+            "city": {"options": [{"value": "Москва", "label": "Москва"}, {"value": "7", "label": "Казань"}], "value": "Москва", "required": true, "disabled": false},
             "token": {"hint": "Где взять"},
             "volume": {"max": 5},
             "rows": {"value": [], "fields": {"room": {"options": [{"value": "Кухня", "label": "Кухня"}]}}},
-        }}));
-        assert!(checked(&declared, json!("текст")).is_err());
-        assert_eq!(checked(&declared, Value::Null).unwrap()["fields"], json!({}));
+        }, "errors": {"city": "Нужно выбрать город"}, "blocks": []}));
+        assert!(checked(&declared, &[], json!("текст")).is_err());
+        assert_eq!(checked(&declared, &[], Value::Null).unwrap()["fields"], json!({}));
         let many: Vec<_> = (0..900).collect();
         assert_eq!(options(&json!(many)).len(), MAX_OPTIONS);
+    }
+
+    #[test]
+    fn declared_pages_are_bounded_and_unique() {
+        let pages = vec![
+            Page { id: "devices".into(), title: "Устройства".into(), ..Page::default() },
+            Page { id: "history".into(), title: "История".into(), group: "Данные".into(), ..Page::default() },
+        ];
+        assert!(validate(&pages).is_ok());
+        let duplicate = vec![pages[0].clone(), pages[0].clone()];
+        assert!(validate(&duplicate).unwrap_err().contains("Повторяющийся"));
+        assert!(validate(&[Page { id: "../devices".into(), title: "Устройства".into(), ..Page::default() }]).is_err());
     }
 }
