@@ -72,6 +72,7 @@
   "icon": "bolt",
   "provides": ["tools", "commands"],
   "permissions": ["tools", "commands", "network", "storage"],
+  "sync_files": ["account.json", "settings.toml"],
   "network_allow": ["api.example.com", "192.168.0.0/16"],
   "min_core": "0.11.0",
   "reboot_on_update": false,
@@ -99,6 +100,7 @@
 - `min_core`: укажи `"0.10.35"` для `jarvis.audio.*` / `jarvis.md5()`, `"0.11.0"` для коллекций настроек `table`/`repeater`/`sequence`, CIDR в `network_allow`, `queue_move`/`library`/`repeat.mode` и `"0.11.2"` для `jarvis.plugins`, `jarvis.music.spectrum`, `jarvis.udp`, своей SVG-иконки, Rust `api: 2` и `provides: ["realtime"]`, `"0.11.3"` для поля настроек `range` и права `music.pcm`, `"0.11.5"` для `jarvis.online()`, `"0.11.6"` для `jarvis.dialog`, `"0.11.8"` для `jarvis.station_diagnostics`, поля `display` в `music.state` и права `network` у Rust `api: 2`.
 - Диалоги плагинов (`dialog.listen`, `dialog_answer`, `dialog.rephrase`, `dialog.context`) не входят в официальный `0.11.8`. До релиза нужна сборка с соответствующими изменениями. После релиза укажите в `min_core` первую версию с нужными возможностями. Суффиксы локальных сборок при сравнении версий не учитываются.
 - `kind`: `"lua"` или `"rust"`.
+- `sync_files` (необязательно, только Rust): до 32 относительных имён файлов внутри `data/`, которые можно переносить между колонками дома вместе с настройками плагина. Указывай только файлы состояния, например настройки аккаунта или сессии; пути абсолютные, `..`, скрытые компоненты и исполняемые файлы запрещены. Синхронизация доступна только при точном совпадении версий ядра и плагина и после отдельного включения на обеих колонках.
 - `main`:
   - для Lua: `"main.lua"` (или имя файла без `..`, `/`, `\`);
   - для Rust: строго имя бинарника в корне ZIP (`[a-zA-Z0-9._-]`, без `/`, не `data`, `data.json`, `plugin.json`, `.`). Ядро само выставит права `0700` на `main`, а на остальные файлы из ZIP поставит `0644`.
