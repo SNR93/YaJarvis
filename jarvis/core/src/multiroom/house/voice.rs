@@ -89,7 +89,15 @@ fn time_part(words: &[&str]) -> bool {
 
 pub(super) fn schedule_for(cmd: &str, name: &str) -> Option<String> {
     let mut words: Vec<_> = cmd.split_whitespace().collect();
-    if matches!(words.as_slice(), ["поставь" | "заведи" | "установи" | "создай", "мне", "таймер" | "будильник" | "напоминание", ..]) {
+    if matches!(
+        words.as_slice(),
+        [
+            "поставь" | "заведи" | "установи" | "создай",
+            "мне",
+            "таймер" | "будильник" | "напоминание",
+            ..
+        ]
+    ) {
         words.remove(1);
     }
     if !matches!(
@@ -246,10 +254,32 @@ pub(super) fn resume(cmd: &str, peers: &[Peer]) -> Option<(Peer, &'static str, S
         // new imperative, stop command or a private chat request to the peer.
         if pending.at.elapsed() > Duration::from_secs(20)
             || crate::fastcmd::is_stop(cmd)
-            || matches!(first, "не" | "нет" | "неважно" | "отмени" | "отмена" | "спасибо"
-                | "включи" | "выключи" | "позвони" | "передай" | "скажи" | "поставь" | "создай"
-                | "заведи" | "напомни" | "отправь" | "покажи" | "расскажи" | "как" | "когда" | "что")
-            || !(first.ends_with("ть") || first.ends_with("ться") || first.ends_with("ти")
+            || matches!(
+                first,
+                "не" | "нет"
+                    | "неважно"
+                    | "отмени"
+                    | "отмена"
+                    | "спасибо"
+                    | "включи"
+                    | "выключи"
+                    | "позвони"
+                    | "передай"
+                    | "скажи"
+                    | "поставь"
+                    | "создай"
+                    | "заведи"
+                    | "напомни"
+                    | "отправь"
+                    | "покажи"
+                    | "расскажи"
+                    | "как"
+                    | "когда"
+                    | "что"
+            )
+            || !(first.ends_with("ть")
+                || first.ends_with("ться")
+                || first.ends_with("ти")
                 || matches!(first, "про" | "о" | "об" | "чтобы" | "надо" | "нужно"))
         {
             return None;
@@ -261,8 +291,12 @@ pub(super) fn resume(cmd: &str, peers: &[Peer]) -> Option<(Peer, &'static str, S
     {
         return None;
     }
-    let glue = if pending.cmd == "напомни" && time_part(&[first]) &&
-        !matches!(first, "через" | "в" | "на" | "к" | "завтра" | "сегодня" | "послезавтра" | "спустя") {
+    let glue = if pending.cmd == "напомни"
+        && time_part(&[first])
+        && !matches!(
+            first,
+            "через" | "в" | "на" | "к" | "завтра" | "сегодня" | "послезавтра" | "спустя"
+        ) {
         " через "
     } else if pending.cmd.contains("таймер") && !matches!(first, "на" | "через") {
         " на "
@@ -455,7 +489,8 @@ pub(super) async fn apply(app: &App, cmd: Local) -> ResultMsg<String> {
                                 "режим «Не беспокоить»" => s.modes.dnd = on,
                                 "ночной режим" => s.night.enabled = on,
                                 "блокировку кнопок" => s.modes.lock_buttons = on,
-                                "локальные таймеры" if !on && s.standalone_no_alice => {
+                                "локальные таймеры" if !on && s.standalone_no_alice =>
+                                {
                                     return Err(io::Error::other(
                                         "Без Алисы таймеры работают только на колонке.",
                                     ));
@@ -520,8 +555,14 @@ mod tests {
                 "поставь таймер на 5 минут",
             ),
             ("поставь напоминание у Паши", "напомни"),
-            ("поставь мне таймер Паше на 5 минут", "поставь таймер на 5 минут"),
-            ("gratis поставь таймер на 20 секунд Паше", "поставь таймер на 20 секунд"),
+            (
+                "поставь мне таймер Паше на 5 минут",
+                "поставь таймер на 5 минут",
+            ),
+            (
+                "gratis поставь таймер на 20 секунд Паше",
+                "поставь таймер на 20 секунд",
+            ),
             (
                 "Напомни Паше через 10 минут выпить чай",
                 "напомни через 10 минут выпить чай",

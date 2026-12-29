@@ -17,6 +17,7 @@ mod builtin;
 pub mod bridge;
 mod process;
 mod ring;
+pub(crate) mod sync;
 mod official;
 pub(crate) mod modules;
 #[cfg(feature = "native-plugins")]
@@ -473,6 +474,9 @@ pub struct Manifest {
     pub types: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<Setting>,
+    /// Дополнительные файлы состояния Rust-плагина относительно data/.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sync_files: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub realtime: Option<realtime::Catalogue>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -683,6 +687,7 @@ impl Manifest {
         card::validate(&self.actions)?;
         widget::validate(&self.widgets)?;
         validate_settings(&self.settings, 0)?;
+        sync::validate_files(self)?;
         self.validate_realtime()?;
         if self.name.trim().is_empty() {
             return Err("у плагина нет name".into());

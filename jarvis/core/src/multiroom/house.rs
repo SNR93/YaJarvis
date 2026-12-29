@@ -18,6 +18,8 @@ struct Identity {
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sync_v2: bool,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,8 +30,13 @@ enum NoteVoice {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Home {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    share: Option<library::Share>,
+    #[serde(
+        default,
+        alias = "share",
+        deserialize_with = "library::read_links",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    links: Vec<library::Share>,
     #[serde(default)]
     note_voice: NoteVoice,
     #[serde(flatten)]
@@ -61,7 +68,7 @@ struct Network {
     home: Home,
     app: Weak<crate::web::Web>,
     peers: BTreeMap<String, Peer>,
-    last_sync: Option<library::Status>,
+    last_sync: BTreeMap<String, library::Status>,
 }
 static NET: Mutex<Option<Network>> = Mutex::new(None);
 fn home() -> Option<Home> {
@@ -113,10 +120,9 @@ fn note_remote_volume(pct: i64) {
 }
 
 fn is_recent_remote_volume(pct: i64) -> bool {
-    REMOTE_VOL
-        .lock()
-        .unwrap()
-        .is_some_and(|(r_pct, at)| at.elapsed() < Duration::from_millis(2500) && (r_pct - pct).abs() <= 10)
+    REMOTE_VOL.lock().unwrap().is_some_and(|(r_pct, at)| {
+        at.elapsed() < Duration::from_millis(2500) && (r_pct - pct).abs() <= 10
+    })
 }
 
 fn should_sync_volume_for_output(
@@ -160,7 +166,10 @@ pub(crate) fn on_local_volume_changed(percent: i64) {
         return;
     }
     PENDING_VOL.store(pct, Release);
-    if VOL_SYNC_BUSY.compare_exchange(false, true, AcqRel, Acquire).is_err() {
+    if VOL_SYNC_BUSY
+        .compare_exchange(false, true, AcqRel, Acquire)
+        .is_err()
+    {
         return;
     }
     let Some(app) = app() else {
@@ -187,10 +196,20 @@ pub(crate) fn on_local_volume_changed(percent: i64) {
             let live = peers();
             let ids = g.active_partners();
             for pid in ids {
-                if let Some(p) = live.iter().find(|x| x.who.id == pid && x.seen.elapsed() < Duration::from_secs(20)) {
+                if let Some(p) = live
+                    .iter()
+                    .find(|x| x.who.id == pid && x.seen.elapsed() < Duration::from_secs(20))
+                {
                     let _ = timeout(
                         Duration::from_secs(3),
-                        request(p, Request::SetVolume { key: g.cfg.key, percent: target }, &[]),
+                        request(
+                            p,
+                            Request::SetVolume {
+                                key: g.cfg.key,
+                                percent: target,
+                            },
+                            &[],
+                        ),
                     )
                     .await;
                 }
@@ -219,10 +238,20 @@ pub(crate) async fn apply_sync_volume_setting(app: &App, enabled: bool) -> Resul
     let _ = g.set_sync_volume(app, enabled);
     let live = peers();
     for pid in g.active_partners() {
-        if let Some(p) = live.iter().find(|x| x.who.id == pid && x.seen.elapsed() < Duration::from_secs(20)) {
+        if let Some(p) = live
+            .iter()
+            .find(|x| x.who.id == pid && x.seen.elapsed() < Duration::from_secs(20))
+        {
             let _ = timeout(
                 Duration::from_secs(3),
-                request(p, Request::SetSyncVolume { key: g.cfg.key, enabled }, &[]),
+                request(
+                    p,
+                    Request::SetSyncVolume {
+                        key: g.cfg.key,
+                        enabled,
+                    },
+                    &[],
+                ),
             )
             .await;
         }
@@ -240,11 +269,12 @@ pub fn start(app: &App) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let Ok(id) = random() else { return };
             let h = Home {
-                share: None,
+                links: Vec::new(),
                 me: Identity {
                     id: hex::encode(id),
                     name: "Колонка".into(),
                     model: None,
+                    sync_v2: false,
                 },
                 key: None,
                 hints: vec![],
@@ -265,7 +295,7 @@ pub fn start(app: &App) {
         home: h,
         app: Arc::downgrade(app),
         peers: Default::default(),
-        last_sync: None,
+        last_sync: BTreeMap::new(),
     });
     tokio::spawn(library::run());
     tokio::spawn(async {
@@ -294,8 +324,8 @@ fn password_key(password: &str) -> [u8; 16] {
 
 /// Сменить ключ дома: старые связи, звонок и общая музыка больше не действуют.
 fn rekey(app: &App, n: &mut Network, h: Home) {
-    if n.home.key != h.key || n.home.share != h.share {
-        n.last_sync = None;
+    if n.home.key != h.key || n.home.links != h.links {
+        n.last_sync.clear();
     }
     if n.home.key != h.key {
         n.peers.clear();
@@ -310,7 +340,9 @@ fn rekey(app: &App, n: &mut Network, h: Home) {
 /// Вход в панель, первый или новый пароль: дом из пароля. Дом, собранный кодом, и колонку,
 /// которую явно отключили, не трогаем — кроме `force` (сами нажали «Объединить»).
 pub async fn adopt_password(app: &App, password: String, force: bool) -> bool {
-    let Ok(key) = tokio::task::spawn_blocking(move || password_key(&password)).await else { return false };
+    let Ok(key) = tokio::task::spawn_blocking(move || password_key(&password)).await else {
+        return false;
+    };
     let _guard = EDIT.lock().await;
     let mut net = NET.lock().unwrap();
     let Some(n) = net.as_mut() else { return false };
@@ -322,7 +354,7 @@ pub async fn adopt_password(app: &App, password: String, force: bool) -> bool {
     }
     let mut h = n.home.clone();
     if h.key != Some(key) {
-        h.share = None;
+        h.links.clear();
     }
     h.key = Some(key);
     h.auto = true;
@@ -344,6 +376,7 @@ fn beacon_key(key: &[u8; 16]) -> aead::LessSafeKey {
 }
 fn local_identity_with_model(me: &Identity) -> Identity {
     let mut id = me.clone();
+    id.sync_v2 = true;
     id.model = Some(crate::hardware::station_model().id.to_string());
     id
 }
@@ -469,7 +502,11 @@ impl Link {
             Cipher::new(sub.as_ref()[..16].try_into().unwrap(), &challenge)
         };
         let (mut tx, mut rx) = (derive(server), derive(!server));
-        tx.send(&mut s, serde_json::to_vec(&local_identity_with_model(&h.me))?).await?;
+        tx.send(
+            &mut s,
+            serde_json::to_vec(&local_identity_with_model(&h.me))?,
+        )
+        .await?;
         let peer: Identity = serde_json::from_slice(&rx.read(&mut s).await?)?;
         if !valid(&peer) || peer.id == h.me.id {
             return Err(invalid());
@@ -511,9 +548,13 @@ impl Destination {
     }
 
     fn from_request(here: bool, on_listener: bool, together: bool) -> Self {
-        if together { Self::Together }
-        else if here == on_listener { Self::Listener }
-        else { Self::Source }
+        if together {
+            Self::Together
+        } else if here == on_listener {
+            Self::Listener
+        } else {
+            Self::Source
+        }
     }
 }
 
@@ -522,20 +563,35 @@ impl Destination {
 enum Request {
     Ping,
     SyncV1(library::Flags),
+    SyncV2,
     AudioStatus,
     Schedule(String),
-    MoveOutput { to_listener: bool },
+    MoveOutput {
+        to_listener: bool,
+    },
     ReleaseListener,
     PrepareListener,
-    Play { destination: Destination, query: String },
+    Play {
+        destination: Destination,
+        query: String,
+    },
     Note(usize),
     SpeakNote(String),
     Call,
     Listen([u8; 16]),
     Leave([u8; 16]),
-    SetVolume { key: [u8; 16], percent: i64 },
-    SetSyncVolume { key: [u8; 16], enabled: bool },
-    Media { key: [u8; 16], op: String },
+    SetVolume {
+        key: [u8; 16],
+        percent: i64,
+    },
+    SetSyncVolume {
+        key: [u8; 16],
+        enabled: bool,
+    },
+    Media {
+        key: [u8; 16],
+        op: String,
+    },
 }
 async fn listen() -> io::Result<()> {
     let socket = TcpListener::bind((Ipv4Addr::UNSPECIFIED, HOME_PORT)).await?;
@@ -565,11 +621,20 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
     };
     let res = match req {
         Request::Ping => Ok(NOTE_CAPABILITY.into()),
+        Request::SyncV2 => {
+            return library::receive_v2(&app, h, ip, link).await;
+        }
         Request::SyncV1(offer) => {
-            return timeout(Duration::from_secs(10), library::receive(&app, h, ip, link, offer)).await?;
+            return timeout(
+                Duration::from_secs(10),
+                library::receive(&app, h, ip, link, offer),
+            )
+            .await?;
         }
         Request::AudioStatus => {
-            if receiving() && current().is_some_and(|g| g.cfg.partner.as_ref() == Some(&link.peer.id)) {
+            if receiving()
+                && current().is_some_and(|g| g.cfg.partner.as_ref() == Some(&link.peer.id))
+            {
                 Ok("playing".into())
             } else {
                 Ok("idle".into())
@@ -577,15 +642,22 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
         }
         Request::Schedule(cmd) => create_schedule(&app, &cmd),
         Request::Play { destination, query } => {
-            if app.store.with(|s| s.dnd()) { Err(BUSY.into()) }
-            else { play_paired(&app, &link.peer.id, destination, &query).await }
+            if app.store.with(|s| s.dnd()) {
+                Err(BUSY.into())
+            } else {
+                play_paired(&app, &link.peer.id, destination, &query).await
+            }
         }
         Request::PrepareListener => {
-            if !current().is_some_and(|g| g.cfg.host.is_some()
-                && g.cfg.partner.as_ref() == Some(&link.peer.id)) {
+            if !current().is_some_and(|g| {
+                g.cfg.host.is_some() && g.cfg.partner.as_ref() == Some(&link.peer.id)
+            }) {
                 Err(LOST.into())
-            } else if app.store.with(|s| s.dnd()) || call().is_some()
-                || app.timers.is_ringing() || app.engine.is_alarm_streaming() {
+            } else if app.store.with(|s| s.dnd())
+                || call().is_some()
+                || app.timers.is_ringing()
+                || app.engine.is_alarm_streaming()
+            {
                 Err(BUSY.into())
             } else {
                 // A local song otherwise masks every incoming frame on this speaker.
@@ -597,9 +669,14 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
         }
         Request::ReleaseListener => {
             let _guard = EDIT.lock().await;
-            if let Some(g) = current().filter(|g| g.cfg.host.is_none()
-                && g.active_partners().iter().any(|id| id == &link.peer.id)) {
-                let (partners, output, pause) = after_release(g.active_partners(), &link.peer.id, *g.output.lock().unwrap());
+            if let Some(g) = current().filter(|g| {
+                g.cfg.host.is_none() && g.active_partners().iter().any(|id| id == &link.peer.id)
+            }) {
+                let (partners, output, pause) = after_release(
+                    g.active_partners(),
+                    &link.peer.id,
+                    *g.output.lock().unwrap(),
+                );
                 if pause {
                     // Do not unmute the other room when the receiver starts its own player.
                     app.engine.music.pause_all(&app.plugins).await;
@@ -618,10 +695,15 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
         Request::MoveOutput { to_listener } => {
             // A listener can only change its own live pair, never a third speaker.
             let _guard = EDIT.lock().await;
-            if let Some(g) = current().filter(|g| g.can_share()
-                && g.cfg.partner.as_ref() == Some(&link.peer.id)) {
+            if let Some(g) =
+                current().filter(|g| g.can_share() && g.cfg.partner.as_ref() == Some(&link.peer.id))
+            {
                 if app.engine.music.state().playing && !on_call() {
-                    let output = if to_listener { Output::Remote } else { Output::Local };
+                    let output = if to_listener {
+                        Output::Remote
+                    } else {
+                        Output::Local
+                    };
                     g.set_output(&app, output)?;
                     Ok("Звук перенесён.".into())
                 } else {
@@ -762,14 +844,21 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
             }
             let pct = percent.clamp(0, 100);
             note_remote_volume(pct);
-            let _ = tokio::task::spawn_blocking(move || crate::speakervol::set_volume_percent_from_sync(pct)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::speakervol::set_volume_percent_from_sync(pct)
+            })
+            .await;
             if g.cfg.host.is_none() {
                 let from_id = link.peer.id.clone();
                 let others: Vec<Peer> = {
                     let ids = g.active_partners();
                     peers()
                         .into_iter()
-                        .filter(|p| p.who.id != from_id && ids.iter().any(|id| id == &p.who.id) && p.seen.elapsed() < Duration::from_secs(20))
+                        .filter(|p| {
+                            p.who.id != from_id
+                                && ids.iter().any(|id| id == &p.who.id)
+                                && p.seen.elapsed() < Duration::from_secs(20)
+                        })
                         .collect()
                 };
                 if !others.is_empty() {
@@ -803,7 +892,12 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
             ADDRESSED_PLAY
                 .scope((), async {
                     match op.as_str() {
-                        "toggle" => app.engine.music.remote_toggle(&app.plugins).await.map(|_| "Готово".into()),
+                        "toggle" => app
+                            .engine
+                            .music
+                            .remote_toggle(&app.plugins)
+                            .await
+                            .map(|_| "Готово".into()),
                         "next" | "prev" => app
                             .engine
                             .music
@@ -844,7 +938,13 @@ async fn open(p: &Peer, req: Request) -> io::Result<Link> {
 }
 async fn request(p: &Peer, req: Request, pcm: &[u8]) -> ResultMsg<String> {
     timeout(
-        Duration::from_secs(if matches!(&req, Request::SpeakNote(_)) { 45 } else if !pcm.is_empty() || matches!(&req, Request::Play { .. }) { 35 } else { 6 }),
+        Duration::from_secs(if matches!(&req, Request::SpeakNote(_)) {
+            45
+        } else if !pcm.is_empty() || matches!(&req, Request::Play { .. }) {
+            35
+        } else {
+            6
+        }),
         async {
             let mut link = open(p, req).await?;
             for b in pcm.chunks(24000) {
@@ -1016,14 +1116,25 @@ fn voice_decision(text: &str, wake: &str) -> Option<u8> {
         .find_map(|prefix| spoken.strip_prefix(prefix))
         .unwrap_or(&spoken);
     match rest.strip_suffix(" пожалуйста").unwrap_or(rest) {
-        "ответь" | "ответить" | "ответь на звонок" | "ответь на вызов" | "прими вызов" | "прими звонок" => {
-            Some(ACCEPT)
-        }
-        "отклони" | "отклонить" | "сбрось" | "не отвечай" | "отклони звонок" | "отклони вызов"
-        | "сбрось звонок" | "сбрось вызов" | "заверши звонок" | "заверши вызов"
-        | "закончи звонок" | "положи трубку" | "отбой" => {
-            Some(END)
-        }
+        "ответь"
+        | "ответить"
+        | "ответь на звонок"
+        | "ответь на вызов"
+        | "прими вызов"
+        | "прими звонок" => Some(ACCEPT),
+        "отклони"
+        | "отклонить"
+        | "сбрось"
+        | "не отвечай"
+        | "отклони звонок"
+        | "отклони вызов"
+        | "сбрось звонок"
+        | "сбрось вызов"
+        | "заверши звонок"
+        | "заверши вызов"
+        | "закончи звонок"
+        | "положи трубку"
+        | "отбой" => Some(END),
         _ => None,
     }
 }
@@ -1087,7 +1198,9 @@ async fn listen_answer(app: App, c: Arc<Call>, phase: u8, wake: String, tail: Ve
     let Some(pcm) = said.filter(|b| active() && b.len() <= 16_000 * 3) else {
         return;
     };
-    let text = if crate::rnnt::available() && (phase == LIVE || app.store.with(|s| s.modes.offline_speech)) {
+    let text = if crate::rnnt::available()
+        && (phase == LIVE || app.store.with(|s| s.modes.offline_speech))
+    {
         crate::rnnt::recognize(&app.data_dir, &pcm).await
     } else {
         use base64::Engine;
@@ -1112,7 +1225,9 @@ async fn listen_answer(app: App, c: Arc<Call>, phase: u8, wake: String, tail: Ve
             if guard.phase.load(Acquire) == CONFIRM {
                 let audio = owner.engine.cached_assistant_phrase(CONFIRM_PHRASE);
                 if let Some(audio) = audio {
-                    owner.engine.call_announcement(audio, || guard.phase.load(Acquire) == CONFIRM);
+                    owner
+                        .engine
+                        .call_announcement(audio, || guard.phase.load(Acquire) == CONFIRM);
                 }
             }
         })
@@ -1124,7 +1239,10 @@ const CONFIRM_PHRASE: &str = "Хорошо.";
 
 /// Объявление звонка голосом своего ассистента: из кеша сразу, иначе синтез в фоне.
 /// Не задерживаем объявление, пока синтезируется «Хорошо».
-fn voice_invitation(app: &App, text: &str) -> (Option<Prompt>, Option<JoinHandle<Option<Vec<u8>>>>) {
+fn voice_invitation(
+    app: &App,
+    text: &str,
+) -> (Option<Prompt>, Option<JoinHandle<Option<Vec<u8>>>>) {
     let cached = app.engine.cached_assistant_phrase(text);
     let confirm_ready = app.engine.cached_assistant_phrase(CONFIRM_PHRASE).is_some();
     let task = cached.is_none().then(|| {
@@ -1134,7 +1252,9 @@ fn voice_invitation(app: &App, text: &str) -> (Option<Prompt>, Option<JoinHandle
     });
     if !confirm_ready {
         let owner = app.clone();
-        tokio::task::spawn_blocking(move || { let _ = owner.engine.assistant_phrase(CONFIRM_PHRASE); });
+        tokio::task::spawn_blocking(move || {
+            let _ = owner.engine.assistant_phrase(CONFIRM_PHRASE);
+        });
     }
     (cached, task)
 }
@@ -1149,7 +1269,9 @@ fn announce(target: App, c: Arc<Call>, audio: Prompt) -> JoinHandle<()> {
             target.engine.call_announcement(audio, || {
                 guard.phase.load(Acquire) == RING && !guard.listening.load(Acquire)
             })
-        }).await.unwrap_or(false);
+        })
+        .await
+        .unwrap_or(false);
         if played {
             log::info!("Колонки: объявление звонка воспроизведено");
             sleep(Duration::from_millis(450)).await;
@@ -1209,7 +1331,9 @@ async fn incoming_call(app: App, mut link: Link) -> io::Result<()> {
         }
         // Give the receiving speaker's own assistant priority. If synthesis
         // fails or stalls, ask the caller's assistant while ringing continues.
-        if local.is_none() && prompt.is_none() && !asked_caller
+        if local.is_none()
+            && prompt.is_none()
+            && !asked_caller
             && (voiced.is_none() || start.elapsed() >= Duration::from_secs(8))
         {
             asked_caller = true;
@@ -1313,7 +1437,10 @@ impl Drop for CallAudio {
 /// Голос в звонок: как в живом разговоре с ассистентом — эхо динамика (голос собеседника)
 /// вычитается AEC3 по референсу плеера, фон убирает шумодав, затем речь подтягивается
 /// к ровной громкости. Работает в своём потоке, чтобы не тормозить сеть.
-fn call_voice(app: App, mic: std::sync::mpsc::Receiver<crate::audio::Frame>) -> std::sync::mpsc::Receiver<Vec<i16>> {
+fn call_voice(
+    app: App,
+    mic: std::sync::mpsc::Receiver<crate::audio::Frame>,
+) -> std::sync::mpsc::Receiver<Vec<i16>> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(24);
     let spawned = std::thread::Builder::new()
         .name("call-voice".into())
@@ -1333,7 +1460,9 @@ fn call_voice(app: App, mic: std::sync::mpsc::Receiver<crate::audio::Frame>) -> 
                 let frame = match mic.recv_timeout(Duration::from_millis(300)) {
                     Ok(f) => f,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if tx.try_send(Vec::new()).is_err_and(|e| matches!(e, std::sync::mpsc::TrySendError::Disconnected(_))) {
+                        if tx.try_send(Vec::new()).is_err_and(|e| {
+                            matches!(e, std::sync::mpsc::TrySendError::Disconnected(_))
+                        }) {
                             break;
                         }
                         continue;
@@ -1454,8 +1583,13 @@ async fn route(app: &App, p: &Peer, op: &str) -> ResultMsg<String> {
     if call().is_some() || app.timers.is_ringing() {
         return Err(BUSY.into());
     }
-    if current().is_some_and(|g| g.cfg.host.is_some() && g.peers.load(Acquire) > 0
-        && !(op == "move" && app.engine.music.state().playing && g.cfg.partner.as_ref() == Some(&p.who.id))) {
+    if current().is_some_and(|g| {
+        g.cfg.host.is_some()
+            && g.peers.load(Acquire) > 0
+            && !(op == "move"
+                && app.engine.music.state().playing
+                && g.cfg.partner.as_ref() == Some(&p.who.id))
+    }) {
         return Err("Сначала выйдите из группы".into());
     }
     let side = match op {
@@ -1464,11 +1598,16 @@ async fn route(app: &App, p: &Peer, op: &str) -> ResultMsg<String> {
         _ => Side::Both,
     };
     if let Some(g) = current().filter(|g| {
-        g.cfg.host.is_none() && g.active_partners().iter().any(|id| id == &p.who.id)
+        g.cfg.host.is_none()
+            && g.active_partners().iter().any(|id| id == &p.who.id)
             && g.active_partners().len() == 1
             && g.peers.load(Acquire) > 0
     }) {
-        let output = if op == "move" { Output::Remote } else { Output::Shared(side) };
+        let output = if op == "move" {
+            Output::Remote
+        } else {
+            Output::Shared(side)
+        };
         if op != "move" {
             g.sticky.store(true, Release);
         }
@@ -1477,7 +1616,8 @@ async fn route(app: &App, p: &Peer, op: &str) -> ResultMsg<String> {
             "move" => "Звук перенесён",
             "both" => "Обе колонки подключены",
             _ => "Стереопара подключена",
-        }.into());
+        }
+        .into());
     }
     let key = random().map_err(|_| LOST)?;
     let old = current().map(|g| g.config());
@@ -1518,7 +1658,9 @@ async fn route(app: &App, p: &Peer, op: &str) -> ResultMsg<String> {
         let _ = request(p, Request::Leave(key), &[]).await;
     }
     let _ = install(app, old.clone(), true);
-    if let Some(prev) = old.filter(|g| g.host.is_none() && g.all_partners().iter().any(|id| id == &p.who.id)) {
+    if let Some(prev) =
+        old.filter(|g| g.host.is_none() && g.all_partners().iter().any(|id| id == &p.who.id))
+    {
         let _ = request(p, Request::Listen(prev.key), &[]).await;
     }
     Err(result.err().unwrap_or_else(|| LOST.into()))
@@ -1528,7 +1670,9 @@ async fn route(app: &App, p: &Peer, op: &str) -> ResultMsg<String> {
 tokio::task_local! { static ADDRESSED_PLAY: (); }
 
 async fn start_music(app: &App, text: &str) -> ResultMsg<String> {
-    ADDRESSED_PLAY.scope((), start_at_destination(app, text)).await
+    ADDRESSED_PLAY
+        .scope((), start_at_destination(app, text))
+        .await
 }
 
 async fn start_at_destination(app: &App, text: &str) -> ResultMsg<String> {
@@ -1536,30 +1680,48 @@ async fn start_at_destination(app: &App, text: &str) -> ResultMsg<String> {
     let host = &app.engine.host;
     let query = music_query(text);
     if query.is_empty() {
-        if !music.state().playing { music.start_default(host).await?; }
+        if !music.state().playing {
+            music.start_default(host).await?;
+        }
         return Ok("Музыка включена.".into());
     }
     let source = (query == "моя волна").then_some("yandex-music");
     let reply = music.play_with_source(host, query, source, false).await;
-    if reply.starts_with("Не получилось") { Err(reply) } else { Ok(reply) }
+    if reply.starts_with("Не получилось") {
+        Err(reply)
+    } else {
+        Ok(reply)
+    }
 }
 
-async fn play_paired(app: &App, partner: &str, destination: Destination, query: &str) -> ResultMsg<String> {
-    if query.chars().count() > 300 || query.chars().any(char::is_control) { return Err("Слишком длинная команда.".into()); }
+async fn play_paired(
+    app: &App,
+    partner: &str,
+    destination: Destination,
+    query: &str,
+) -> ResultMsg<String> {
+    if query.chars().count() > 300 || query.chars().any(char::is_control) {
+        return Err("Слишком длинная команда.".into());
+    }
     let _guard = EDIT.try_lock().map_err(|_| BUSY)?;
-    let group = current().filter(|g| g.cfg.host.is_none()
-        && g.cfg.partner.as_deref() == Some(partner)).ok_or(LOST)?;
+    let group = current()
+        .filter(|g| g.cfg.host.is_none() && g.cfg.partner.as_deref() == Some(partner))
+        .ok_or(LOST)?;
     if call().is_some() || app.timers.is_ringing() || app.engine.is_alarm_streaming() {
         return Err(BUSY.into());
     }
     let previous = *group.output.lock().unwrap();
     let output = destination.output(previous);
     if output != Output::Local {
-        if !group.can_share() { return Err(LOST.into()); }
+        if !group.can_share() {
+            return Err(LOST.into());
+        }
         let peer = paired_lead(&group)?;
         request(&peer, Request::PrepareListener, &[]).await?;
     }
-    if output != previous { group.set_output(app, output).map_err(|_| LOST)?; }
+    if output != previous {
+        group.set_output(app, output).map_err(|_| LOST)?;
+    }
     let result = start_music(app, query).await;
     if result.is_err() && output != previous {
         group.set_output(app, previous).map_err(|_| LOST)?;
@@ -1568,14 +1730,31 @@ async fn play_paired(app: &App, partner: &str, destination: Destination, query: 
 }
 
 fn paired_lead(group: &Group) -> ResultMsg<Peer> {
-    peers().into_iter().find(|p| group.cfg.partner.as_ref() == Some(&p.who.id)
-        && p.seen.elapsed() < Duration::from_secs(20)).ok_or_else(|| LOST.into())
+    peers()
+        .into_iter()
+        .find(|p| {
+            group.cfg.partner.as_ref() == Some(&p.who.id)
+                && p.seen.elapsed() < Duration::from_secs(20)
+        })
+        .ok_or_else(|| LOST.into())
 }
 
 fn starts_local_session(op: &str, queued: bool) -> bool {
-    !queued && ADDRESSED_PLAY.try_with(|_| ()).is_err() && matches!(op,
-        "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" |
-        "resume_saved" | "propose" | "queue_play" | "resume" | "start")
+    !queued
+        && ADDRESSED_PLAY.try_with(|_| ()).is_err()
+        && matches!(
+            op,
+            "play"
+                | "play_id"
+                | "play_liked"
+                | "play_playlist"
+                | "play_album"
+                | "resume_saved"
+                | "propose"
+                | "queue_play"
+                | "resume"
+                | "start"
+        )
 }
 
 /// Колонка вышла из группы ради своей музыки. Её убираем из списка: слушать она уже перестала,
@@ -1594,11 +1773,17 @@ fn should_return_local(output: Output, sticky: bool) -> bool {
 }
 
 pub(crate) async fn local_start(op: &str, queued: bool) -> ResultMsg<()> {
-    if !starts_local_session(op, queued) { return Ok(()); }
-    let Some(group) = current().filter(|g| !g.active_partners().is_empty()) else { return Ok(()) };
+    if !starts_local_session(op, queued) {
+        return Ok(());
+    }
+    let Some(group) = current().filter(|g| !g.active_partners().is_empty()) else {
+        return Ok(());
+    };
     if group.cfg.host.is_none() {
         let _guard = EDIT.lock().await;
-        if let Some(active) = current().filter(|g| g.cfg.host.is_none() && !g.active_partners().is_empty()) {
+        if let Some(active) =
+            current().filter(|g| g.cfg.host.is_none() && !g.active_partners().is_empty())
+        {
             let mut out = active.output.lock().unwrap();
             if should_return_local(*out, active.sticky.load(Acquire)) {
                 *out = Output::Local;
@@ -1625,7 +1810,11 @@ pub(crate) async fn detach_follower_to_local() -> bool {
     });
     if let Some(lead) = lead {
         // Best-effort release: even if the lead went offline, this speaker stays independent locally.
-        let _ = timeout(Duration::from_secs(2), request(&lead, Request::ReleaseListener, &[])).await;
+        let _ = timeout(
+            Duration::from_secs(2),
+            request(&lead, Request::ReleaseListener, &[]),
+        )
+        .await;
     }
     true
 }
@@ -1640,11 +1829,21 @@ async fn play_at(app: &App, p: &Peer, together: bool, query: &str) -> ResultMsg<
     let listener = group.as_ref().is_some_and(|g| g.cfg.host.is_some());
     let destination = Destination::from_request(here, listener, together);
     log::info!("Колонки: адрес воспроизведения {destination:?}, команда с приёмника: {listener}");
-    if let Some(group) = group.as_ref().filter(|g| g.cfg.partner.is_some() &&
-        (here || g.cfg.partner.as_ref() == Some(&p.who.id))) {
+    if let Some(group) = group
+        .as_ref()
+        .filter(|g| g.cfg.partner.is_some() && (here || g.cfg.partner.as_ref() == Some(&p.who.id)))
+    {
         if listener {
             let lead = paired_lead(group)?;
-            return request(&lead, Request::Play { destination, query: query.into() }, &[]).await;
+            return request(
+                &lead,
+                Request::Play {
+                    destination,
+                    query: query.into(),
+                },
+                &[],
+            )
+            .await;
         }
         let partner = group.cfg.partner.as_deref().ok_or(LOST)?;
         return play_paired(app, partner, destination, query).await;
@@ -1672,12 +1871,17 @@ async fn play_note(app: App, bytes: Vec<u8>) -> ResultMsg<String> {
     let playback = tokio::task::spawn_blocking(move || app.engine.incoming_note(&bytes, started));
     match rx.await {
         Ok(()) => Ok("Воспроизведение начато".into()),
-        Err(_) => playback.await.map_err(|_| BUSY.to_string())?.map(|_| "Сообщение воспроизведено".into()),
+        Err(_) => playback
+            .await
+            .map_err(|_| BUSY.to_string())?
+            .map(|_| "Сообщение воспроизведено".into()),
     }
 }
 
 async fn send_note<SendFuture, RenderFuture>(
-    mode: NoteVoice, capability: &str, text: &str,
+    mode: NoteVoice,
+    capability: &str,
+    text: &str,
     send: impl Fn(Request, Vec<u8>) -> SendFuture,
     render: impl FnOnce() -> RenderFuture,
 ) -> ResultMsg<()>
@@ -1700,12 +1904,17 @@ async fn execute(app: App, p: Peer, op: &str, text: &str) -> ResultMsg<String> {
         return Err(LOST.into());
     }
     match op {
-        "ping" => request(&p, Request::Ping, &[]).await.map(|_| "На связи".into()),
+        "ping" => request(&p, Request::Ping, &[])
+            .await
+            .map(|_| "На связи".into()),
         "check_audio" => {
             let _guard = EDIT.try_lock().map_err(|_| BUSY)?;
-            let Some(group) = current().filter(|g| !busy(&app)
-                && g.cfg.partner.as_ref() == Some(&p.who.id) && g.can_share()) else {
-                return Err("Для проверки остановите музыку и выберите подключённую колонку".into());
+            let Some(group) = current().filter(|g| {
+                !busy(&app) && g.cfg.partner.as_ref() == Some(&p.who.id) && g.can_share()
+            }) else {
+                return Err(
+                    "Для проверки остановите музыку и выберите подключённую колонку".into(),
+                );
             };
             let side = match text {
                 "left" => Side::Left,
@@ -1717,7 +1926,9 @@ async fn execute(app: App, p: Peer, op: &str, text: &str) -> ResultMsg<String> {
                 request(&p, Request::AudioStatus, &[]).await
             };
             let (played, status) = tokio::join!(
-                CHANNEL_CHECK.scope(side, crate::mp3_stream::check_channels(&app.data_dir)), check);
+                CHANNEL_CHECK.scope(side, crate::mp3_stream::check_channels(&app.data_dir)),
+                check
+            );
             played?;
             if status?.as_str() != "playing" {
                 return Err("Вторая колонка не подтвердила вывод звука".into());
@@ -1736,7 +1947,10 @@ async fn execute(app: App, p: Peer, op: &str, text: &str) -> ResultMsg<String> {
         }
         "message" => {
             if text.trim().is_empty() {
-                return Err(format!("Повторите команду с текстом сообщения для колонки «{}».", p.who.name));
+                return Err(format!(
+                    "Повторите команду с текстом сообщения для колонки «{}».",
+                    p.who.name
+                ));
             }
             if text.chars().count() > 220 {
                 return Err("Введите до 220 символов".into());
@@ -1744,15 +1958,25 @@ async fn execute(app: App, p: Peer, op: &str, text: &str) -> ResultMsg<String> {
             let h = home().ok_or(LOST)?;
             // The authenticated discovery ping already negotiated text support.
             let capability = if p.text_notes { NOTE_CAPABILITY } else { "" };
-            send_note(h.note_voice, capability, text, |req, bytes| {
+            send_note(
+                h.note_voice,
+                capability,
+                text,
+                |req, bytes| {
                 let target = &p;
                 async move { request(target, req, &bytes).await }
-            }, || async {
+                },
+                || async {
                 let phrase = note_phrase(&h.me.name, text);
                 tokio::task::spawn_blocking(move || app.engine.outgoing_note(&phrase))
-                    .await.map_err(|_| "Ошибка синтеза")?
-                    .map_err(|_| "Не удалось озвучить сообщение. Проверьте голос ассистента.".to_string())
-            }).await?;
+                        .await
+                        .map_err(|_| "Ошибка синтеза")?
+                        .map_err(|_| {
+                            "Не удалось озвучить сообщение. Проверьте голос ассистента.".to_string()
+                        })
+                },
+            )
+            .await?;
             Ok(delivered(text))
         }
         "call" => {
@@ -1806,11 +2030,21 @@ pub(crate) async fn forward_media(op: &str) -> bool {
     if let Some(lead) = lead {
         match timeout(
             Duration::from_secs(3),
-            request(&lead, Request::Media { key: g.cfg.key, op: op.to_string() }, &[]),
+            request(
+                &lead,
+                Request::Media {
+                    key: g.cfg.key,
+                    op: op.to_string(),
+                },
+                &[],
+            ),
         )
         .await
         {
-            Ok(Ok(_)) => log::info!("Стереопара: команда {op} передана ведущей колонке «{}»", lead.who.name),
+            Ok(Ok(_)) => log::info!(
+                "Стереопара: команда {op} передана ведущей колонке «{}»",
+                lead.who.name
+            ),
             Ok(Err(e)) => log::info!("Стереопара: команда {op} не принята ведущей колонкой: {e}"),
             Err(_) => log::info!("Стереопара: тайм-аут передачи команды {op} ведущей колонке"),
         }
@@ -1836,15 +2070,23 @@ pub(crate) fn physical_snapshot() -> Value {
                 .partner
                 .as_deref()
                 .and_then(|pid| live_peers.iter().find(|p| p.who.id == pid))
-                .or_else(|| g.cfg.host.and_then(|ip| live_peers.iter().find(|p| p.ip == ip)))
+                .or_else(|| {
+                    g.cfg
+                        .host
+                        .and_then(|ip| live_peers.iter().find(|p| p.ip == ip))
+                })
                 .map(|p| p.who.name.clone())
                 .or_else(|| Some("Ведущая колонка".into()))
         })
     } else {
         None
     };
-    let (local_active, active_ids, stereo_side, stereo_partner_id): (bool, Vec<String>, &str, Option<String>) =
-        match g.as_ref() {
+    let (local_active, active_ids, stereo_side, stereo_partner_id): (
+        bool,
+        Vec<String>,
+        &str,
+        Option<String>,
+    ) = match g.as_ref() {
             Some(g) if g.cfg.host.is_none() => {
                 let out = *g.output.lock().unwrap();
                 let active_peers = if out != Output::Local && g.peers.load(Acquire) > 0 {
@@ -1852,7 +2094,8 @@ pub(crate) fn physical_snapshot() -> Value {
                 } else {
                     Vec::new()
                 };
-                let (side, partner_id) = if out == Output::Remote || out == Output::Local || active_peers.is_empty() {
+            let (side, partner_id) =
+                if out == Output::Remote || out == Output::Local || active_peers.is_empty() {
                     ("off", None)
                 } else if active_peers.len() == 1 {
                     let s = match out {
@@ -2020,7 +2263,11 @@ pub(crate) async fn set_stereo_mode(partner_id: &str, mode: &str) -> ResultMsg<V
         if connected {
             if let Some(prev) = old.filter(|g| g.host.is_none()) {
                 let known = peers();
-                for rid in prev.all_partners().into_iter().filter(|id| id != &partner.who.id) {
+                for rid in prev
+                    .all_partners()
+                    .into_iter()
+                    .filter(|id| id != &partner.who.id)
+                {
                     if let Some(p) = known.iter().find(|x| x.who.id == rid) {
                         let _ = request(p, Request::Leave(prev.key), &[]).await;
                     }
@@ -2041,7 +2288,10 @@ pub(crate) async fn set_stereo_mode(partner_id: &str, mode: &str) -> ResultMsg<V
     Err(result.err().unwrap_or_else(|| LOST.into()))
 }
 
-pub(crate) async fn set_physical_outputs(play_local: bool, peer_ids: &[String]) -> ResultMsg<Value> {
+pub(crate) async fn set_physical_outputs(
+    play_local: bool,
+    peer_ids: &[String],
+) -> ResultMsg<Value> {
     let app = app().ok_or_else(|| LOST.to_string())?;
     let _guard = EDIT.lock().await;
     let mut next_ids: Vec<String> = Vec::new();
@@ -2071,7 +2321,8 @@ pub(crate) async fn set_physical_outputs(play_local: bool, peer_ids: &[String]) 
                     }
                 }
             } else {
-                g.set_output(&app, Output::Local).map_err(|_| LOST.to_string())?;
+                g.set_output(&app, Output::Local)
+                    .map_err(|_| LOST.to_string())?;
                 g.sticky.store(false, Release);
             }
         }
@@ -2139,7 +2390,9 @@ pub(crate) async fn set_physical_outputs(play_local: bool, peer_ids: &[String]) 
             let expected = next_ids.len();
             let mut connected = false;
             for _ in 0..45 {
-                if current().is_some_and(|cur| Arc::ptr_eq(&cur, &g) && cur.peers.load(Acquire) >= expected) {
+                if current()
+                    .is_some_and(|cur| Arc::ptr_eq(&cur, &g) && cur.peers.load(Acquire) >= expected)
+                {
                     connected = true;
                     break;
                 }
@@ -2157,8 +2410,10 @@ pub(crate) async fn set_physical_outputs(play_local: bool, peer_ids: &[String]) 
                 let _ = request(p, Request::Leave(g.cfg.key), &[]).await;
             }
         }
-        g.set_output(&app, desired_output).map_err(|_| LOST.to_string())?;
-        g.set_partners(&app, next_ids).map_err(|_| LOST.to_string())?;
+        g.set_output(&app, desired_output)
+            .map_err(|_| LOST.to_string())?;
+        g.set_partners(&app, next_ids)
+            .map_err(|_| LOST.to_string())?;
         let snap = physical_snapshot();
         return Ok(snap);
     }
@@ -2227,7 +2482,7 @@ fn snapshot() -> Value {
     let share = app().map(|app| library::status(&app, &h));
     let list = peers()
         .into_iter()
-        .map(|p| json!({"id":p.who.id,"name":p.who.name,"online":p.seen.elapsed().as_secs()<20}))
+        .map(|p| json!({"id":p.who.id,"name":p.who.name,"sync_v2":p.who.sync_v2,"online":p.seen.elapsed().as_secs()<20}))
         .collect::<Vec<_>>();
     let call=call().map(|c|json!({"name":c.name,"phase":match c.phase.load(Acquire){RING=>"incoming",LIVE=>"live",END=>"ending",_=>"waiting"}}));
     json!({"name":h.me.name,"note_voice":h.note_voice,"sync_volume":h.sync_volume,"wake":app().as_ref().map(call_wake),"linked":h.key.is_some(),"auto":h.auto,"peers":list,"call":call,"audio":state(),"share":share,
@@ -2250,17 +2505,23 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 return bad("Не удалось объединить колонки");
             }
         }
-        "sync_facts" | "sync_characters" | "note_voice" | "name" | "create" | "join" | "unlink" => {
+        "sync_resolve" => {
+            if let Err(error) = library::resolve(&v, text) {
+                return bad(error);
+            }
+        }
+        "sync_people" | "sync_voices" | "sync_personal" | "sync_plugin" | "sync_plugins"
+        | "sync_facts" | "sync_characters" | "note_voice" | "name" | "create" | "join"
+        | "unlink" => {
             let _guard = EDIT.lock().await;
             let mut net = NET.lock().unwrap();
             let Some(n) = net.as_mut() else {
                 return bad("Сеть недоступна");
             };
             let mut h = n.home.clone();
-            if matches!(op, "sync_facts" | "sync_characters") {
-                match library::configure(&app.store, n, &v, op, text) {
-                    Ok(share) => h.share = share,
-                    Err(error) => return bad(error),
+            if op.starts_with("sync_") {
+                if let Err(error) = library::configure(&app, n, &mut h, &v, op, text) {
+                    return bad(error);
                 }
             } else if op == "note_voice" {
                 h.note_voice = match text {
@@ -2292,7 +2553,7 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 }
                 h.auto = false;
                 h.left = op == "unlink";
-                h.share = None;
+                h.links.clear();
             }
             if save(&app, &h).is_err() {
                 return bad("Ошибка записи");
@@ -2456,7 +2717,9 @@ fn target_speaker(target: &str, name: &str) -> bool {
             }
             let name = norm_text(name);
             if let Some(stem) = name.strip_suffix(['а', 'я']) {
-                return ["ину", "иной"].iter().any(|ending| person == format!("{stem}{ending}"));
+                return ["ину", "иной"]
+                    .iter()
+                    .any(|ending| person == format!("{stem}{ending}"));
             }
         }
     }
@@ -2465,7 +2728,8 @@ fn target_speaker(target: &str, name: &str) -> bool {
 
 fn play_tail(cmd: &str) -> Option<&str> {
     ["включи ", "поставь ", "запусти ", "играй ", "воспроизведи "]
-        .iter().find_map(|verb| cmd.strip_prefix(verb))
+        .iter()
+        .find_map(|verb| cmd.strip_prefix(verb))
         .map(|tail| tail.strip_prefix("только ").unwrap_or(tail))
 }
 
@@ -2475,17 +2739,32 @@ fn is_sound_word(text: &str) -> bool {
 
 fn music_query(text: &str) -> &str {
     match text.trim() {
-        "музыку" | "музыка" | "звук" | "аудио" | "воспроизведение" | "поток" => "",
-        "мою волну" | "моя волна" | "мою волну яндекс музыки" => "моя волна",
+        "музыку" | "музыка" | "звук" | "аудио" | "воспроизведение" | "поток" => {
+            ""
+        }
+        "мою волну" | "моя волна" | "мою волну яндекс музыки" => {
+            "моя волна"
+        }
         other => other,
     }
 }
 
 fn everywhere_query_kind(cmd: &str) -> Option<(&str, bool)> {
     let tail = play_tail(cmd)?;
-    for place in ["на обеих колонках", "на обоих колонках", "на двух колонках",
-        "на всех колонках", "на обеих", "на обоих", "во всем доме", "по всему дому", "везде"] {
-        if tail == place { return Some(("", false)); }
+    for place in [
+        "на обеих колонках",
+        "на обоих колонках",
+        "на двух колонках",
+        "на всех колонках",
+        "на обеих",
+        "на обоих",
+        "во всем доме",
+        "по всему дому",
+        "везде",
+    ] {
+        if tail == place {
+            return Some(("", false));
+        }
         if let Some(q) = tail.strip_prefix(place).and_then(|s| s.strip_prefix(' ')) {
             let q = q.trim();
             return Some((music_query(q), is_sound_word(q)));
@@ -2505,7 +2784,8 @@ fn everywhere_query(cmd: &str) -> Option<&str> {
 
 fn speaker_first(tail: &str) -> Option<&str> {
     ["на колонке ", "на колонку ", "на станции ", "на станцию "]
-        .iter().find_map(|prefix| tail.strip_prefix(prefix))
+        .iter()
+        .find_map(|prefix| tail.strip_prefix(prefix))
 }
 
 fn addressed_song<'a>(cmd: &'a str, name: &str) -> Option<&'a str> {
@@ -2523,14 +2803,18 @@ fn addressed_song<'a>(cmd: &'a str, name: &str) -> Option<&'a str> {
 
 fn music_target(cmd: &str) -> Option<(&str, &str)> {
     let tail = ["включи ", "поставь ", "запусти ", "перенеси ", "переведи "]
-        .iter().find_map(|verb| cmd.strip_prefix(verb))?;
+        .iter()
+        .find_map(|verb| cmd.strip_prefix(verb))?;
     let (music, target) = tail.rsplit_once(" на ")?;
-    if music.is_empty() || target.is_empty() { return None; }
+    if music.is_empty() || target.is_empty() {
+        return None;
+    }
     Some((music, target))
 }
 
 fn speaker_noun(text: &str) -> bool {
-    text.split_whitespace().any(|w| matches!(w, "колонку" | "колонке" | "станцию" | "станции"))
+    text.split_whitespace()
+        .any(|w| matches!(w, "колонку" | "колонке" | "станцию" | "станции"))
 }
 
 // Live ASR, text chat and the tool guard see different stages of the same
@@ -2544,7 +2828,8 @@ struct Delivery<'a> {
 
 fn message_kind(s: &str) -> Option<&'static str> {
     ["сообщение", "напоминание", "голосовое сообщение"]
-        .into_iter().find(|k| s == *k || s.strip_prefix(k).is_some_and(|v| v.starts_with(' ')))
+        .into_iter()
+        .find(|k| s == *k || s.strip_prefix(k).is_some_and(|v| v.starts_with(' ')))
 }
 
 fn delivery(cmd: &str) -> Option<Delivery<'_>> {
@@ -2553,11 +2838,22 @@ fn delivery(cmd: &str) -> Option<Delivery<'_>> {
     // Short interjections and common ASR substitutions before a clear imperative.
     // Do not search arbitrary sentences for a quoted or negated command.
     let cmd = ["шары ", "выкладываю ", "хорошо ", "ладно ", "ага "]
-        .iter().find_map(|s| cmd.strip_prefix(s).filter(|tail| {
-            ["отправь сообщение ", "передай сообщение ", "отправь на колонку ", "передай на колонку "]
-                .iter().any(|prefix| tail.starts_with(prefix))
-        })).unwrap_or(cmd);
-    let lead = cmd.split_once(' ')
+        .iter()
+        .find_map(|s| {
+            cmd.strip_prefix(s).filter(|tail| {
+                [
+                    "отправь сообщение ",
+                    "передай сообщение ",
+                    "отправь на колонку ",
+                    "передай на колонку ",
+                ]
+                .iter()
+                .any(|prefix| tail.starts_with(prefix))
+            })
+        })
+        .unwrap_or(cmd);
+    let lead = cmd
+        .split_once(' ')
         .filter(|(wake, _)| wake.chars().count() <= 12 && crate::fastcmd::name_like(wake))
         .map_or(cmd, |(_, rest)| rest);
     let recovered_wake = lead != cmd;
@@ -2567,34 +2863,81 @@ fn delivery(cmd: &str) -> Option<Delivery<'_>> {
     } else {
         lead.split_once(' ')?
     };
-    if !matches!(verb, "передай" | "скажи" | "отправь" | "пошли" | "сообщи" | "дай" | "правь") {
+    if !matches!(
+        verb,
+        "передай" | "скажи" | "отправь" | "пошли" | "сообщи" | "дай" | "правь"
+    ) {
         return None;
     }
     let kind = message_kind(tail);
-    let tail = kind.and_then(|k| tail.strip_prefix(k)).unwrap_or(tail).trim_start();
-    let destination = tail.strip_prefix("на колонку ").or_else(|| tail.strip_prefix("на станцию "));
+    let tail = kind
+        .and_then(|k| tail.strip_prefix(k))
+        .unwrap_or(tail)
+        .trim_start();
+    let destination = tail
+        .strip_prefix("на колонку ")
+        .or_else(|| tail.strip_prefix("на станцию "));
     if verb == "правь" && destination.is_none() {
         return None;
     }
-    let device = destination.or_else(|| ["на колонке ", "колонке ", "колонку ", "на станции ",
-        "станции ", "станцию "].iter().find_map(|s| tail.strip_prefix(s)));
-    if device.is_none() && !speaker_noun(tail) && (explicit_messenger(cmd) || recovered_wake && kind.is_none()) {
+    let device = destination.or_else(|| {
+        [
+            "на колонке ",
+            "колонке ",
+            "колонку ",
+            "на станции ",
+            "станции ",
+            "станцию ",
+        ]
+        .iter()
+        .find_map(|s| tail.strip_prefix(s))
+    });
+    if device.is_none()
+        && !speaker_noun(tail)
+        && (explicit_messenger(cmd) || recovered_wake && kind.is_none())
+    {
         return None;
     }
-    let target = device.or_else(|| ["к ", "в ", "на ", "для "].iter()
-        .find_map(|s| tail.strip_prefix(s))).unwrap_or(tail);
-    Some(Delivery { verb, kind, target, device: device.is_some() })
+    let target = device
+        .or_else(|| {
+            ["к ", "в ", "на ", "для "]
+                .iter()
+                .find_map(|s| tail.strip_prefix(s))
+        })
+        .unwrap_or(tail);
+    Some(Delivery {
+        verb,
+        kind,
+        target,
+        device: device.is_some(),
+    })
 }
 
 // An explicit delivery verb without a time means an intercom message. A
 // scheduled reminder stays on the named speaker, including any follow-up.
 fn message_request(cmd: &str, name: &str) -> Option<(&'static str, String)> {
-    let Delivery { verb, kind: before, target, device } = delivery(cmd)?;
+    let Delivery {
+        verb,
+        kind: before,
+        target,
+        device,
+    } = delivery(cmd)?;
     let rest = addressed(target, name)?;
     fn suffix(s: &str) -> Option<&str> {
-        ["на колонку", "на станцию", "на ее колонку", "на его колонку", "на ее станцию", "на его станцию"]
-            .iter().find_map(|prefix| s.strip_prefix(prefix)
-                .filter(|tail| tail.is_empty() || tail.starts_with(' ')).map(str::trim_start))
+        [
+            "на колонку",
+            "на станцию",
+            "на ее колонку",
+            "на его колонку",
+            "на ее станцию",
+            "на его станцию",
+        ]
+        .iter()
+        .find_map(|prefix| {
+            s.strip_prefix(prefix)
+                .filter(|tail| tail.is_empty() || tail.starts_with(' '))
+                .map(str::trim_start)
+        })
     }
     // «Передай <имя> <фраза>» is literal dictation, even for "что" or "напоминание".
     if verb == "передай" && before.is_none() && !device && !explicit_messenger(cmd) {
@@ -2603,11 +2946,16 @@ fn message_request(cmd: &str, name: &str) -> Option<(&'static str, String)> {
     let address_end = suffix(rest);
     let rest = address_end.unwrap_or(rest);
     let after = message_kind(rest);
-    let mut body = after.and_then(|k| rest.strip_prefix(k)).unwrap_or(rest).trim_start();
+    let mut body = after
+        .and_then(|k| rest.strip_prefix(k))
+        .unwrap_or(rest)
+        .trim_start();
     let trailing_device = after.and_then(|_| suffix(body));
     let device = device || address_end.is_some() || trailing_device.is_some();
     body = trailing_device.unwrap_or(body);
-    if !device && explicit_messenger(cmd) { return None; }
+    if !device && explicit_messenger(cmd) {
+        return None;
+    }
     // ASR can drop the beginning of «передай». Never turn «дай Маше книгу»
     // or «отправь Маше деньги» into unsolicited audio.
     if verb == "дай" {
@@ -2617,8 +2965,11 @@ fn message_request(cmd: &str, name: &str) -> Option<(&'static str, String)> {
             return None;
         }
     }
-    if matches!(verb, "отправь" | "пошли") && !device && before.or(after).is_none()
-        && !body.starts_with("чтобы ") && !body.starts_with("чтоб ")
+    if matches!(verb, "отправь" | "пошли")
+        && !device
+        && before.or(after).is_none()
+        && !body.starts_with("чтобы ")
+        && !body.starts_with("чтоб ")
     {
         return None;
     }
@@ -2628,7 +2979,9 @@ fn message_request(cmd: &str, name: &str) -> Option<(&'static str, String)> {
     body = body.strip_prefix("что ").unwrap_or(body);
     if before.or(after) == Some("напоминание") {
         let request = format!("напомни {body}");
-        if body.is_empty() || crate::timers::parse_voice_command(&request, &jiff::Zoned::now()).is_some() {
+        if body.is_empty()
+            || crate::timers::parse_voice_command(&request, &jiff::Zoned::now()).is_some()
+        {
             return Some(("schedule", request.trim_end().into()));
         }
     }
@@ -2636,10 +2989,16 @@ fn message_request(cmd: &str, name: &str) -> Option<(&'static str, String)> {
 }
 
 fn explicit_message(cmd: &str) -> bool {
-    delivery(cmd).is_some_and(|d| d.device || speaker_noun(d.target) && d.kind.is_some()
+    delivery(cmd).is_some_and(|d| {
+        d.device
+            || speaker_noun(d.target) && d.kind.is_some()
         || (matches!(d.kind, Some("сообщение" | "голосовое сообщение"))
-            && !explicit_messenger(cmd) && linked() && d.target.split_whitespace().next()
-                .is_some_and(|word| !matches!(word,"мне"|"всем"|"себе") && word.ends_with(['е','у','ю']))))
+                && !explicit_messenger(cmd)
+                && linked()
+                && d.target.split_whitespace().next().is_some_and(|word| {
+                    !matches!(word, "мне" | "всем" | "себе") && word.ends_with(['е', 'у', 'ю'])
+                }))
+    })
 }
 
 fn parse(cmd: &str, name: &str) -> Option<(&'static str, String)> {
@@ -2710,7 +3069,10 @@ fn parse(cmd: &str, name: &str) -> Option<(&'static str, String)> {
     None
 }
 fn is_unpair_command(cmd: &str) -> bool {
-    let norm = cmd.trim().replace("стерео пару", "стереопару").replace("стерео пары", "стереопары");
+    let norm = cmd
+        .trim()
+        .replace("стерео пару", "стереопару")
+        .replace("стерео пары", "стереопары");
     let cmd = norm.as_str();
     if matches!(
         cmd,
@@ -2774,7 +3136,9 @@ fn is_unpair_command(cmd: &str) -> bool {
 
 /// Куда играть музыке: «перенеси музыку на…», «включи … на колонке …».
 fn sound_target(cmd: &str) -> bool {
-    ["перенеси музыку ", "перенеси трек ", "перенеси песню "].iter().any(|s| cmd.starts_with(s))
+    ["перенеси музыку ", "перенеси трек ", "перенеси песню "]
+        .iter()
+        .any(|s| cmd.starts_with(s))
         || play_tail(cmd).and_then(speaker_first).is_some()
         || music_target(cmd).is_some_and(|(_, target)| speaker_noun(target))
 }
@@ -2805,12 +3169,23 @@ fn intent_in(text: &str, bluetooth: bool) -> Option<ResultMsg<(Peer, &'static st
     if found.is_empty() && explicit_message(cmd) {
         return Some(Err("Не нашёл такую колонку в доме.".into()));
     }
-    if found.is_empty() && let Some(next)=voice::resume(cmd,&list) {return Some(Ok(next));}
-    if found.is_empty() && let Some(next)=voice::resume(cmd,std::slice::from_ref(&me)) {return Some(Ok(next));}
+    if found.is_empty()
+        && let Some(next) = voice::resume(cmd, &list)
+    {
+        return Some(Ok(next));
+    }
+    if found.is_empty()
+        && let Some(next) = voice::resume(cmd, std::slice::from_ref(&me))
+    {
+        return Some(Ok(next));
+    }
     // Станции без имени зовутся просто «Колонка», и «перенеси музыку на колонку» подходит им всем сразу.
     // Рядом с Bluetooth-колонкой это не уточнить: кого имели в виду, решит модель.
-    if bluetooth && found.len() > 1
-        && found.iter().all(|(p, op, _)| matches!(*op, "move" | "play_there") && norm_text(&p.who.name) == "колонка")
+    if bluetooth
+        && found.len() > 1
+        && found.iter().all(|(p, op, _)| {
+            matches!(*op, "move" | "play_there") && norm_text(&p.who.name) == "колонка"
+        })
     {
         return None;
     }
@@ -2905,7 +3280,8 @@ fn intent_in(text: &str, bluetooth: bool) -> Option<ResultMsg<(Peer, &'static st
         return None;
     }
     if found.is_empty()
-        && (unknown_note || unknown_timer
+        && (unknown_note
+            || unknown_timer
             || voice::explicit_schedule(cmd)
             || cmd.contains("стереопару с ")
             || sound_target(cmd)
@@ -2939,16 +3315,36 @@ pub fn linked() -> bool {
     home().is_some_and(|h| h.key.is_some())
 }
 fn plain_music(cmd: &str) -> Option<&'static str> {
-    let cmd = ["привет ", "здравствуй ", "здравствуйте ", "доброе утро ", "добрый день ", "добрый вечер "]
-        .iter().find_map(|s| cmd.strip_prefix(s)).unwrap_or(cmd);
-    let tail = ["включи ", "запусти ", "поставь "].iter()
-        .find_map(|s| cmd.strip_prefix("пожалуйста ").unwrap_or(cmd).strip_prefix(s))?;
+    let cmd = [
+        "привет ",
+        "здравствуй ",
+        "здравствуйте ",
+        "доброе утро ",
+        "добрый день ",
+        "добрый вечер ",
+    ]
+    .iter()
+    .find_map(|s| cmd.strip_prefix(s))
+    .unwrap_or(cmd);
+    let tail = ["включи ", "запусти ", "поставь "].iter().find_map(|s| {
+        cmd.strip_prefix("пожалуйста ")
+            .unwrap_or(cmd)
+            .strip_prefix(s)
+    })?;
     match tail {
-        "музыку" | "музыку у меня" | "музыку здесь" | "музыку у себя" => Some(""),
+        "музыку" | "музыку у меня" | "музыку здесь" | "музыку у себя" => {
+            Some("")
+        }
         "мою волну" | "мою волну яндекс музыки" => Some("yandex-music"),
-        "музыку ютуб" | "музыку youtube" | "музыку на ютубе" | "музыку на youtube"
-            | "музыку с ютуба" | "музыку с youtube" => Some("youtube"),
-        "музыку soundcloud" | "музыку на soundcloud" | "музыку саундклауд" => Some("soundcloud"),
+        "музыку ютуб"
+        | "музыку youtube"
+        | "музыку на ютубе"
+        | "музыку на youtube"
+        | "музыку с ютуба"
+        | "музыку с youtube" => Some("youtube"),
+        "музыку soundcloud" | "музыку на soundcloud" | "музыку саундклауд" => {
+            Some("soundcloud")
+        }
         _ => None,
     }
 }
@@ -2956,9 +3352,10 @@ fn plain_music(cmd: &str) -> Option<&'static str> {
 fn local_music(cmd: &str) -> Option<&'static str> {
     let source = plain_music(cmd)?;
     let app = app()?;
-    (app.store.with(|s| s.standalone_no_alice) || linked() ||
-        (source.is_empty() && !app.plugins.music_providers().is_empty()) ||
-        (!source.is_empty() && source != "yandex-music"))
+    (app.store.with(|s| s.standalone_no_alice)
+        || linked()
+        || (source.is_empty() && !app.plugins.music_providers().is_empty())
+        || (!source.is_empty() && source != "yandex-music"))
         .then_some(source)
 }
 
@@ -2972,7 +3369,9 @@ async fn move_track(app: &App, target: &Peer) -> ResultMsg<String> {
     let here = home().is_some_and(|h| h.me.id == target.who.id);
     // Keep the player, queue and position on the speaker that owns the track.
     if app.engine.music.state().playing {
-        if !here { return route(app, target, "move").await; }
+        if !here {
+            return route(app, target, "move").await;
+        }
         let _guard = EDIT.lock().await;
         if let Some(group) = current().filter(|g| g.cfg.host.is_none()) {
             group.set_output(app, Output::Local).map_err(|_| LOST)?;
@@ -2982,7 +3381,8 @@ async fn move_track(app: &App, target: &Peer) -> ResultMsg<String> {
     let Some(group) = current().filter(|g| g.cfg.host.is_some()) else {
         return Err(NO_TRACK.into());
     };
-    let lead = peers().into_iter()
+    let lead = peers()
+        .into_iter()
         .find(|p| group.cfg.partner.as_ref() == Some(&p.who.id))
         .ok_or(LOST)?;
     if !here && target.who.id != lead.who.id {
@@ -3032,10 +3432,21 @@ pub async fn command_with_transcript(text: &str, raw: &str) -> Option<String> {
                 "yandex-music" => "Моя волна",
                 _ => "Музыка",
             };
-            app.engine.music.transport_with_source(&app.plugins, Some(source), "play",
-                json!({"query":query,"autoplay":true})).await
+            app.engine
+                .music
+                .transport_with_source(
+                    &app.plugins,
+                    Some(source),
+                    "play",
+                    json!({"query":query,"autoplay":true}),
+                )
+                .await
         };
-        return Some(result.map(|_| "Музыка включена.".to_string()).unwrap_or_else(|e| e));
+        return Some(
+            result
+                .map(|_| "Музыка включена.".to_string())
+                .unwrap_or_else(|e| e),
+        );
     }
     let plan = plan?;
     let (p, op, t) = match plan {
@@ -3043,10 +3454,16 @@ pub async fn command_with_transcript(text: &str, raw: &str) -> Option<String> {
         Err(e) => return Some(e),
     };
     if op == "move" {
-        if p.seen.elapsed() > Duration::from_secs(20) { return Some(LOST.into()); }
+        if p.seen.elapsed() > Duration::from_secs(20) {
+            return Some(LOST.into());
+        }
         return Some(move_track(&app()?, &p).await.unwrap_or_else(|e| e));
     }
-    let payload = if op == "message" { original_body(raw, &t) } else { &t };
+    let payload = if op == "message" {
+        original_body(raw, &t)
+    } else {
+        &t
+    };
     Some(execute(app()?, p, op, payload).await.unwrap_or_else(|e| e))
 }
 
@@ -3057,7 +3474,13 @@ mod tests {
     async fn note_falls_back_only_before_playback() {
         for (mode, capability, reply, expected, success) in [
             (NoteVoice::Auto, NOTE_CAPABILITY, Ok("started"), "T", true),
-            (NoteVoice::Auto, NOTE_CAPABILITY, Err(NEED_AUDIO), "TA", true),
+            (
+                NoteVoice::Auto,
+                NOTE_CAPABILITY,
+                Err(NEED_AUDIO),
+                "TA",
+                true,
+            ),
             (NoteVoice::Auto, NOTE_CAPABILITY, Err(LOST), "T", false),
             (NoteVoice::Auto, NOTE_CAPABILITY, Err(BUSY), "T", false),
             (NoteVoice::Auto, "На связи", Ok("unused"), "A", true),
@@ -3065,7 +3488,11 @@ mod tests {
         ] {
             let sent = std::cell::RefCell::new(String::new());
             let rendered = std::cell::Cell::new(false);
-            let result = send_note(mode, capability, "Первая. Я тут.", |req, bytes| {
+            let result = send_note(
+                mode,
+                capability,
+                "Первая. Я тут.",
+                |req, bytes| {
                 let r = match req {
                     Request::SpeakNote(body) => {
                         sent.borrow_mut().push('T');
@@ -3104,11 +3531,12 @@ mod tests {
 
     fn test_home(name: &str, key: u8, id: u8) -> Home {
         Home {
-            share: None,
+            links: Vec::new(),
             me: Identity {
                 name: name.into(),
                 id: hex::encode([id; 16]),
                 model: None,
+                sync_v2: false,
             },
             key: Some([key; 16]),
             hints: vec![],
@@ -3124,12 +3552,24 @@ mod tests {
         let ids = |list: &[&str]| list.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let shared = Output::Shared(Side::Both);
         // Последняя ушла: в списке её нет, иначе «обе колонки» включит только ведущую.
-        assert_eq!(after_release(ids(&["b"]), "b", shared), (vec![], Output::Local, false));
+        assert_eq!(
+            after_release(ids(&["b"]), "b", shared),
+            (vec![], Output::Local, false)
+        );
         // Музыка звучала только там: ставим на паузу, а не переносим сюда.
-        assert_eq!(after_release(ids(&["b"]), "b", Output::Remote), (vec![], Output::Local, true));
+        assert_eq!(
+            after_release(ids(&["b"]), "b", Output::Remote),
+            (vec![], Output::Local, true)
+        );
         // Остальные продолжают играть.
-        assert_eq!(after_release(ids(&["b", "c"]), "b", shared), (ids(&["c"]), shared, false));
-        assert_eq!(after_release(ids(&["b", "c"]), "c", Output::Remote), (ids(&["b"]), Output::Remote, false));
+        assert_eq!(
+            after_release(ids(&["b", "c"]), "b", shared),
+            (ids(&["c"]), shared, false)
+        );
+        assert_eq!(
+            after_release(ids(&["b", "c"]), "c", Output::Remote),
+            (ids(&["b"]), Output::Remote, false)
+        );
     }
     #[test]
     fn remote_volume_echo_suppression_and_legacy_home_sync_flag() {
@@ -3140,7 +3580,10 @@ mod tests {
         assert!(!is_recent_remote_volume(80));
         *REMOTE_VOL.lock().unwrap() = None;
         assert!(!is_recent_remote_volume(60));
-        let old: Home = serde_json::from_str(r#"{"id":"00000000000000000000000000000000","name":"Кухня","key":null}"#).unwrap();
+        let old: Home = serde_json::from_str(
+            r#"{"id":"00000000000000000000000000000000","name":"Кухня","key":null}"#,
+        )
+        .unwrap();
         assert!(!old.sync_volume);
         assert!(old.output_order.is_empty());
         assert_eq!(old.me.model, None);
@@ -3163,6 +3606,7 @@ mod tests {
             id: hex::encode([7; 16]),
             name: "Зал".into(),
             model: Some("mini3pro".into()),
+            sync_v2: true,
         };
         let encoded = serde_json::to_vec(&id_with_model).unwrap();
         let decoded: Identity = serde_json::from_slice(&encoded).unwrap();
@@ -3170,7 +3614,10 @@ mod tests {
     }
     #[test]
     fn media_request_roundtrip_and_snapshot_stereo_defaults() {
-        let req = Request::Media { key: [7; 16], op: "toggle".into() };
+        let req = Request::Media {
+            key: [7; 16],
+            op: "toggle".into(),
+        };
         let raw = serde_json::to_vec(&req).unwrap();
         let decoded: Request = serde_json::from_slice(&raw).unwrap();
         match decoded {
@@ -3192,13 +3639,20 @@ mod tests {
         assert_eq!(password_key("пароль-123"), password_key("пароль-123"));
         assert_ne!(password_key("пароль-123"), password_key("пароль-124"));
         // старый файл дома без новых полей читается
-        let old: Home = serde_json::from_str(r#"{"id":"00000000000000000000000000000000","name":"Кухня","key":null}"#).unwrap();
+        let old: Home = serde_json::from_str(
+            r#"{"id":"00000000000000000000000000000000","name":"Кухня","key":null}"#,
+        )
+        .unwrap();
         assert!(!old.auto && !old.left);
     }
     #[test]
     fn destination_is_relative_to_the_player_not_the_microphone() {
-        for (here, listener, want) in [(true, false, Output::Local), (false, true, Output::Local),
-            (false, false, Output::Remote), (true, true, Output::Remote)] {
+        for (here, listener, want) in [
+            (true, false, Output::Local),
+            (false, true, Output::Local),
+            (false, false, Output::Remote),
+            (true, true, Output::Remote),
+        ] {
             let dest = Destination::from_request(here, listener, false);
             assert_eq!(dest.output(Output::Shared(Side::Both)), want);
             let all = Destination::from_request(here, listener, true);
@@ -3209,13 +3663,28 @@ mod tests {
 
     #[tokio::test]
     async fn only_an_explicit_start_uses_the_other_speaker() {
-        for op in ["start", "resume", "play", "play_id", "queue_play", "play_liked", "play_album", "play_playlist"] {
+        for op in [
+            "start",
+            "resume",
+            "play",
+            "play_id",
+            "queue_play",
+            "play_liked",
+            "play_album",
+            "play_playlist",
+        ] {
             assert!(starts_local_session(op, false), "{op}");
             assert!(!starts_local_session(op, true));
-            ADDRESSED_PLAY.scope((), async {
+            ADDRESSED_PLAY
+                .scope((), async {
                 assert!(!starts_local_session(op, false));
-                assert!(tokio::spawn(async move { starts_local_session(op, false) }).await.unwrap());
-            }).await;
+                    assert!(
+                        tokio::spawn(async move { starts_local_session(op, false) })
+                            .await
+                            .unwrap()
+                    );
+                })
+                .await;
             assert!(starts_local_session(op, false));
         }
         for op in ["next", "prev", "seek", "pause", "status", "like", "enqueue"] {
@@ -3233,27 +3702,89 @@ mod tests {
 
     #[test]
     fn volume_sync_only_runs_for_active_shared_output() {
-        assert!(!should_sync_volume_for_output(false, false, Output::Local, true, 1));
-        assert!(!should_sync_volume_for_output(false, false, Output::Remote, true, 1));
-        assert!(should_sync_volume_for_output(false, false, Output::Shared(Side::Left), true, 1));
-        assert!(should_sync_volume_for_output(false, false, Output::Shared(Side::Right), true, 1));
-        assert!(should_sync_volume_for_output(false, false, Output::Shared(Side::Both), true, 2));
-        assert!(!should_sync_volume_for_output(false, false, Output::Shared(Side::Left), false, 1));
-        assert!(!should_sync_volume_for_output(false, false, Output::Shared(Side::Left), true, 0));
-        assert!(should_sync_volume_for_output(true, false, Output::Shared(Side::Both), true, 1));
-        assert!(!should_sync_volume_for_output(true, true, Output::Shared(Side::Both), true, 1));
+        assert!(!should_sync_volume_for_output(
+            false,
+            false,
+            Output::Local,
+            true,
+            1
+        ));
+        assert!(!should_sync_volume_for_output(
+            false,
+            false,
+            Output::Remote,
+            true,
+            1
+        ));
+        assert!(should_sync_volume_for_output(
+            false,
+            false,
+            Output::Shared(Side::Left),
+            true,
+            1
+        ));
+        assert!(should_sync_volume_for_output(
+            false,
+            false,
+            Output::Shared(Side::Right),
+            true,
+            1
+        ));
+        assert!(should_sync_volume_for_output(
+            false,
+            false,
+            Output::Shared(Side::Both),
+            true,
+            2
+        ));
+        assert!(!should_sync_volume_for_output(
+            false,
+            false,
+            Output::Shared(Side::Left),
+            false,
+            1
+        ));
+        assert!(!should_sync_volume_for_output(
+            false,
+            false,
+            Output::Shared(Side::Left),
+            true,
+            0
+        ));
+        assert!(should_sync_volume_for_output(
+            true,
+            false,
+            Output::Shared(Side::Both),
+            true,
+            1
+        ));
+        assert!(!should_sync_volume_for_output(
+            true,
+            true,
+            Output::Shared(Side::Both),
+            true,
+            1
+        ));
     }
 
     #[test]
     fn simple_local_play_does_not_consume_a_recipient_or_queue() {
-        for text in ["Включи музыку", "Джарвис, включи музыку у меня",
-            "Алиса, привет. Включи музыку, пожалуйста"] {
+        for text in [
+            "Включи музыку",
+            "Джарвис, включи музыку у меня",
+            "Алиса, привет. Включи музыку, пожалуйста",
+        ] {
             assert_eq!(plain_music(&voice::clean(text)), Some(""), "{text}");
         }
         assert_eq!(plain_music("включи мою волну"), Some("yandex-music"));
         assert_eq!(plain_music("включи музыку ютуб"), Some("youtube"));
-        for cmd in ["включи музыку на колонке маши", "включи музыку на обоих",
-            "добавь музыку в очередь", "не включай музыку", "включи музыку и расскажи сказку"] {
+        for cmd in [
+            "включи музыку на колонке маши",
+            "включи музыку на обоих",
+            "добавь музыку в очередь",
+            "не включай музыку",
+            "включи музыку и расскажи сказку",
+        ] {
             assert_eq!(plain_music(cmd), None);
         }
     }
@@ -3262,10 +3793,20 @@ mod tests {
     fn russian_destination() {
         let raw = "Передай Маше: Что, уже 18:30?";
         let (_, body) = parse(&norm_text(raw), "Маша").unwrap();
-        assert_eq!(delivered(original_body(raw, &body)), "«Что, уже 18:30?» передано.");
-        for tail in ["что всё готово", "сообщение принято", "напоминание через пять минут"] {
+        assert_eq!(
+            delivered(original_body(raw, &body)),
+            "«Что, уже 18:30?» передано."
+        );
+        for tail in [
+            "что всё готово",
+            "сообщение принято",
+            "напоминание через пять минут",
+        ] {
             let tail = norm_text(tail);
-            assert_eq!(parse(&format!("передай маше {tail}"), "Маша"), Some(("message", tail)));
+            assert_eq!(
+                parse(&format!("передай маше {tail}"), "Маша"),
+                Some(("message", tail))
+            );
         }
         assert_eq!(sender_from("Паша"), "Паши");
         assert_eq!(sender_from("Маша"), "Маши");
@@ -3333,7 +3874,7 @@ mod tests {
             home: test_home("Миди", 1, 1),
             app: Weak::new(),
             peers: BTreeMap::new(),
-            last_sync: None,
+            last_sync: BTreeMap::new(),
         };
         network.peers.insert(lite.who.id.clone(), lite.clone());
         assert!(NET.lock().unwrap().replace(network).is_none());
@@ -3365,7 +3906,11 @@ mod tests {
             ("Включи на обеих", "play", ""),
             ("Включи мою волну на обоих", "play", "моя волна"),
             ("Включи во всём доме джаз", "play", "джаз"),
-            ("Включи на колонке Лайт мою волну", "play_there", "моя волна"),
+            (
+                "Включи на колонке Лайт мою волну",
+                "play_there",
+                "моя волна",
+            ),
             ("Включи музыку во всём доме.", "play", ""),
             ("Включи музыку на всех колонках", "play", ""),
             ("Включи звук на всех колонках", "both_only", ""),
@@ -3382,13 +3927,25 @@ mod tests {
         assert!(intent("Таймер на пять минут").is_none());
         assert!(intent("Напомни мне через пять минут снять чайник").is_none());
         assert!(intent("Таймер у Маши на пять минут").unwrap().is_err());
-        assert!(intent("Поставь таймер Паше на пять минут").unwrap().is_err());
-        assert!(intent("Поставь таймер на пять минут Паше").unwrap().is_err());
+        assert!(
+            intent("Поставь таймер Паше на пять минут")
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            intent("Поставь таймер на пять минут Паше")
+                .unwrap()
+                .is_err()
+        );
         let z = jiff::Zoned::now();
         assert!(voice::ask(&lite, "напомни", &z).is_some());
         let (_, _, when) = intent("через пять минут").unwrap().unwrap();
         assert_eq!(when, "напомни через пять минут");
-        assert!(voice::ask(&lite, &when, &z).unwrap().ends_with("О чём напомнить?"));
+        assert!(
+            voice::ask(&lite, &when, &z)
+                .unwrap()
+                .ends_with("О чём напомнить?")
+        );
         assert!(intent("включи ночник").is_none());
         let (to, _, full) = intent("проверить духовку").unwrap().unwrap();
         assert_eq!(to.who.id, lite.who.id);
@@ -3408,13 +3965,23 @@ mod tests {
         assert!(intent("Включи музыку на Машину колонку").unwrap().is_err());
         assert!(intent("Включи на колонке Маши мою волну").unwrap().is_err());
         let (me, op, query) = intent("Включи на колонке Миди мою волну").unwrap().unwrap();
-        assert_eq!((me.who.name.as_str(), op, query.as_str()), ("Миди", "play_there", "моя волна"));
+        assert_eq!(
+            (me.who.name.as_str(), op, query.as_str()),
+            ("Миди", "play_there", "моя волна")
+        );
         assert!(intent("Включи плейлист в машину").is_none());
         assert!(intent("Включи музыку на YouTube").is_none());
-        assert!(intent("Отправь колонке Маша напоминание что пора").unwrap().is_err());
+        assert!(
+            intent("Отправь колонке Маша напоминание что пора")
+                .unwrap()
+                .is_err()
+        );
         let clipped = "жарюсь. Правь на колонку Маша, чтобы зашла в Discord.";
         assert!(matches(clipped));
-        assert!(intent(clipped).unwrap().is_err(), "never fall through to the model for a missing speaker");
+        assert!(
+            intent(clipped).unwrap().is_err(),
+            "never fall through to the model for a missing speaker"
+        );
         let masha = peer("Маша", 4);
         NET.lock()
             .unwrap()
@@ -3423,9 +3990,18 @@ mod tests {
             .peers
             .insert(masha.who.id.clone(), masha);
         for (raw, expected) in [
-            ("jarvis, отправь сообщение Маше, чтобы она зашла в Discord. Я тут.", "чтобы она зашла в Discord. Я тут."),
-            ("шары. Отправь сообщение Маше, зайди в Discord, блядь, заебала.", "зайди в Discord, блядь, заебала."),
-            ("Выкладываю. Отправь сообщение Маше на колонку. Зайди в Discord, блядь, заебала.", "Зайди в Discord, блядь, заебала."),
+            (
+                "jarvis, отправь сообщение Маше, чтобы она зашла в Discord. Я тут.",
+                "чтобы она зашла в Discord. Я тут.",
+            ),
+            (
+                "шары. Отправь сообщение Маше, зайди в Discord, блядь, заебала.",
+                "зайди в Discord, блядь, заебала.",
+            ),
+            (
+                "Выкладываю. Отправь сообщение Маше на колонку. Зайди в Discord, блядь, заебала.",
+                "Зайди в Discord, блядь, заебала.",
+            ),
             ("Отправь Маше на колонку. Привет!", "Привет!"),
         ] {
             let command = crate::fastcmd::command_for_phrase(raw, "Джарвис");
@@ -3438,35 +4014,102 @@ mod tests {
         for (phrase, expected, payload) in [
             (clipped, "message", "чтобы зашла в discord"),
             (spoken.as_str(), "message", "чтобы зашла в discord"),
-            ("Джарвис, от правь на колонку Маши, что пора домой", "message", "пора домой"),
-            ("Жарвис, правь на колонку Маши: привет!", "message", "привет"),
-            ("jarvis, отправь сообщение Маше, чтобы она зашла в Discord. Я тут.", "message", "чтобы она зашла в discord я тут"),
-            ("шары. Отправь сообщение Маше, зайди в Discord, блядь, заебала.", "message", "зайди в discord блядь заебала"),
-            ("Выкладываю. Отправь сообщение Маше на колонку. Зайди в Discord, блядь, заебала.", "message", "зайди в discord блядь заебала"),
+            (
+                "Джарвис, от правь на колонку Маши, что пора домой",
+                "message",
+                "пора домой",
+            ),
+            (
+                "Жарвис, правь на колонку Маши: привет!",
+                "message",
+                "привет",
+            ),
+            (
+                "jarvis, отправь сообщение Маше, чтобы она зашла в Discord. Я тут.",
+                "message",
+                "чтобы она зашла в discord я тут",
+            ),
+            (
+                "шары. Отправь сообщение Маше, зайди в Discord, блядь, заебала.",
+                "message",
+                "зайди в discord блядь заебала",
+            ),
+            (
+                "Выкладываю. Отправь сообщение Маше на колонку. Зайди в Discord, блядь, заебала.",
+                "message",
+                "зайди в discord блядь заебала",
+            ),
             ("Правь на колонку Маша чтобы", "message", ""),
-            ("Правь на станцию Маше сообщение пора домой", "message", "пора домой"),
-            ("Правь на колонку Маша напоминание через пять минут зайти в Discord", "schedule",
-                "напомни через пять минут зайти в discord"),
-            ("Отправь Маше, чтобы зашла в Discord", "message", "чтобы зашла в discord"),
-            ("Джарвис, дай Маше, чтобы зашла в Discord.", "message", "чтобы зашла в discord"),
-            ("Отправь колонке Маша напоминание, что надо идти в Discord зайти.", "message",
-                "надо идти в discord зайти"),
-            ("Отправь напоминание на колонку Маши через пять минут зайти в Discord", "schedule",
-                "напомни через пять минут зайти в discord"),
-            ("Отправь Маше сообщение что ужин готов", "message", "ужин готов"),
+            (
+                "Правь на станцию Маше сообщение пора домой",
+                "message",
+                "пора домой",
+            ),
+            (
+                "Правь на колонку Маша напоминание через пять минут зайти в Discord",
+                "schedule",
+                "напомни через пять минут зайти в discord",
+            ),
+            (
+                "Отправь Маше, чтобы зашла в Discord",
+                "message",
+                "чтобы зашла в discord",
+            ),
+            (
+                "Джарвис, дай Маше, чтобы зашла в Discord.",
+                "message",
+                "чтобы зашла в discord",
+            ),
+            (
+                "Отправь колонке Маша напоминание, что надо идти в Discord зайти.",
+                "message",
+                "надо идти в discord зайти",
+            ),
+            (
+                "Отправь напоминание на колонку Маши через пять минут зайти в Discord",
+                "schedule",
+                "напомни через пять минут зайти в discord",
+            ),
+            (
+                "Отправь Маше сообщение что ужин готов",
+                "message",
+                "ужин готов",
+            ),
             ("Дай Маше знать, что пора домой", "message", "пора домой"),
-            ("Передай на колонку Маши, выключи свет", "message", "выключи свет"),
-            ("Скажи колонке Маша, что пора в Telegram", "message", "пора в telegram"),
+            (
+                "Передай на колонку Маши, выключи свет",
+                "message",
+                "выключи свет",
+            ),
+            (
+                "Скажи колонке Маша, что пора в Telegram",
+                "message",
+                "пора в telegram",
+            ),
         ] {
             let (to, op, body) = intent(phrase).unwrap().unwrap();
-            assert_eq!((to.who.name.as_str(), op, body.as_str()), ("Маша", expected, payload), "{phrase}");
+            assert_eq!(
+                (to.who.name.as_str(), op, body.as_str()),
+                ("Маша", expected, payload),
+                "{phrase}"
+            );
         }
-        for phrase in ["Дай Маше книгу", "Отправь Маше деньги", "Отправь Маше сообщение в Telegram",
-            "Передай Маше в Телеграм привет", "Не отправляй колонке Маша сообщение",
-            "Правь текст про колонку Маша", "Не правь на колонку Маша, чтобы зашла в Discord",
-            "Правь Маше сообщение в Telegram", "Правь на колонке Маша громкость",
-            "Жарюсь на солнце", "Правь в Telegram текст про Машу", "Правь Маше, чтобы зашла в Discord",
-            "Отправь Маше деньги, чтобы купила книгу", "Отправь Маше в Telegram, чтобы зашла в Discord"] {
+        for phrase in [
+            "Дай Маше книгу",
+            "Отправь Маше деньги",
+            "Отправь Маше сообщение в Telegram",
+            "Передай Маше в Телеграм привет",
+            "Не отправляй колонке Маша сообщение",
+            "Правь текст про колонку Маша",
+            "Не правь на колонку Маша, чтобы зашла в Discord",
+            "Правь Маше сообщение в Telegram",
+            "Правь на колонке Маша громкость",
+            "Жарюсь на солнце",
+            "Правь в Telegram текст про Машу",
+            "Правь Маше, чтобы зашла в Discord",
+            "Отправь Маше деньги, чтобы купила книгу",
+            "Отправь Маше в Telegram, чтобы зашла в Discord",
+        ] {
             assert!(intent(phrase).is_none(), "{phrase}");
         }
         for phrase in [
@@ -3491,10 +4134,17 @@ mod tests {
             assert_eq!(op, "play_there");
             assert_eq!(query, "");
         }
-        for phrase in ["Включи на колонке Маши мою волну", "Джарвис, включи мою волну на колонке Маши",
-            "Включи только на колонке Маши мою волну", "Поставь мою волну только на колонке Маши"] {
+        for phrase in [
+            "Включи на колонке Маши мою волну",
+            "Джарвис, включи мою волну на колонке Маши",
+            "Включи только на колонке Маши мою волну",
+            "Поставь мою волну только на колонке Маши",
+        ] {
             let (to, op, query) = intent(phrase).unwrap().unwrap();
-            assert_eq!((to.who.name.as_str(), op, query.as_str()), ("Маша", "play_there", "моя волна"));
+            assert_eq!(
+                (to.who.name.as_str(), op, query.as_str()),
+                ("Маша", "play_there", "моя волна")
+            );
         }
         assert!(intent("Включи стереопару").is_some());
         for phrase in [
@@ -3513,11 +4163,18 @@ mod tests {
             "Разъедини стереопару с Машей",
             "Выключи стерео пару",
         ] {
-            let (_, op, arg) = intent(phrase).unwrap_or_else(|| panic!("{phrase}")).unwrap();
+            let (_, op, arg) = intent(phrase)
+                .unwrap_or_else(|| panic!("{phrase}"))
+                .unwrap();
             assert_eq!(op, "unpair", "{phrase}");
             assert!(arg.is_empty(), "{phrase}");
         }
-        for nope in ["выключи свет", "отмени таймер", "включи стереопару", "раздели на два"] {
+        for nope in [
+            "выключи свет",
+            "отмени таймер",
+            "включи стереопару",
+            "раздели на два",
+        ] {
             assert!(!is_unpair_command(nope), "{nope}");
         }
         assert!(intent("Включи музыку во всем доме").unwrap().is_err());
@@ -3559,46 +4216,91 @@ mod tests {
                 home: test_home(me, 1, 1),
                 app: Weak::new(),
                 peers: BTreeMap::from([(peer.who.id.clone(), peer)]),
-                last_sync: None,
+                last_sync: BTreeMap::new(),
             });
             test();
         };
-        let error = |phrase| intent_in(phrase, false).unwrap_or_else(|| panic!("{phrase}")).err();
+        let error = |phrase| {
+            intent_in(phrase, false)
+                .unwrap_or_else(|| panic!("{phrase}"))
+                .err()
+        };
         // Обе Станции без имени.
         check("Колонка", "Колонка", &|| {
-            for phrase in ["Перенеси музыку на колонку", "Перенеси звук на колонку", "Включи музыку на колонке", "Переключи музыку на колонку"] {
-                assert_eq!(error(phrase).unwrap(), "Уточните имя колонки. Названия должны различаться.", "{phrase}");
+            for phrase in [
+                "Перенеси музыку на колонку",
+                "Перенеси звук на колонку",
+                "Включи музыку на колонке",
+                "Переключи музыку на колонку",
+            ] {
+                assert_eq!(
+                    error(phrase).unwrap(),
+                    "Уточните имя колонки. Названия должны различаться.",
+                    "{phrase}"
+                );
                 assert!(intent_in(phrase, true).is_none(), "{phrase}");
             }
             // Разговор с другой Станцией Bluetooth не касается.
             assert!(intent_in("Передай на колонку: обед готов", true).is_some());
             assert!(intent_in("Включи музыку на всех колонках", true).is_some());
-            assert!(intent_in("Перенеси музыку на другую колонку", true).unwrap().is_ok());
+            assert!(
+                intent_in("Перенеси музыку на другую колонку", true)
+                    .unwrap()
+                    .is_ok()
+            );
         });
         check("Миди", "Кухня", &|| {
-            for phrase in ["Перенеси музыку на колонку Гинзу", "Перенеси музыку на Гинзу", "Включи на колонке Гинзу джаз", "Включи джаз на колонке Гинзу"] {
-                assert_eq!(error(phrase).unwrap(), "Не нашёл такую колонку в доме.", "{phrase}");
+            for phrase in [
+                "Перенеси музыку на колонку Гинзу",
+                "Перенеси музыку на Гинзу",
+                "Включи на колонке Гинзу джаз",
+                "Включи джаз на колонке Гинзу",
+            ] {
+                assert_eq!(
+                    error(phrase).unwrap(),
+                    "Не нашёл такую колонку в доме.",
+                    "{phrase}"
+                );
                 assert!(intent_in(phrase, true).is_none(), "{phrase}");
             }
             // Названная Станция по-прежнему получает команду, а незнакомый адресат — отказ.
-            for (phrase, op) in [("Перенеси музыку на кухню", "move"), ("Включи джаз на колонке Кухня", "play_there"), ("Позвони на кухню", "call")] {
-                let (to, got, _) = intent_in(phrase, true).unwrap_or_else(|| panic!("{phrase}")).unwrap();
+            for (phrase, op) in [
+                ("Перенеси музыку на кухню", "move"),
+                ("Включи джаз на колонке Кухня", "play_there"),
+                ("Позвони на кухню", "call"),
+            ] {
+                let (to, got, _) = intent_in(phrase, true)
+                    .unwrap_or_else(|| panic!("{phrase}"))
+                    .unwrap();
                 assert_eq!((to.who.name.as_str(), got), ("Кухня", op), "{phrase}");
             }
-            for phrase in ["Позвони на колонку Гинзу", "Передай на колонку Гинзу: обед готов", "Включи стереопару с Гинзу"] {
-                assert!(intent_in(phrase, true).unwrap_or_else(|| panic!("{phrase}")).is_err(), "{phrase}");
+            for phrase in [
+                "Позвони на колонку Гинзу",
+                "Передай на колонку Гинзу: обед готов",
+                "Включи стереопару с Гинзу",
+            ] {
+                assert!(
+                    intent_in(phrase, true)
+                        .unwrap_or_else(|| panic!("{phrase}"))
+                        .is_err(),
+                    "{phrase}"
+                );
             }
         });
     }
 
     #[test]
     fn call_commands_cannot_accept_a_live_or_already_closed_line() {
-        for cmd in ["Джарвис, заверши звонок", "Сбрось звонок!", "положи трубку"] {
+        for cmd in ["Джарвис, заверши звонок", "Сбрось звонок!", "положи трубку"]
+        {
             assert_eq!(call_decision(LIVE, cmd, "Джарвис"), Some(END));
             assert_eq!(call_decision(RING, cmd, "Джарвис"), Some(END));
             assert_eq!(call_decision(END, cmd, "Джарвис"), None);
         }
-        assert_eq!(call_decision(RING, "Атлас, ответь на звонок", "Атлас"), Some(CONFIRM));
+        assert_eq!(
+            call_decision(RING, "Атлас, ответь на звонок", "Атлас"),
+            Some(CONFIRM)
+        );
         assert_eq!(call_decision(LIVE, "ответь", "Джарвис"), None);
         assert_eq!(call_decision(RING, "да", "Джарвис"), None);
     }

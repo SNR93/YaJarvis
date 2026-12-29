@@ -21,7 +21,7 @@ fn invalid() -> io::Error {
     io::Error::other("invalid speaker library")
 }
 
-fn fingerprint(bytes: &[u8]) -> String {
+pub(super) fn fingerprint(bytes: &[u8]) -> String {
     hex::encode(&Sha256::digest(bytes)[..16])
 }
 
@@ -79,7 +79,13 @@ fn observe<T: Serialize>(
     for (key, value) in current {
         let mut v = [0; 2];
         v[side] = 1;
-        rows.insert(key, Record { v, value: Some(value) });
+        rows.insert(
+            key,
+            Record {
+                v,
+                value: Some(value),
+            },
+        );
     }
     let next = index(&rows)?;
     // Record local observations before the first byte leaves. If the connection
@@ -126,7 +132,15 @@ fn characters(s: &Settings) -> BTreeMap<String, Character> {
     s.prompts
         .iter()
         .filter(|p| custom(&p.id))
-        .map(|p| (p.id.clone(), Character { name: p.name.clone(), text: p.text.clone() }))
+        .map(|p| {
+            (
+                p.id.clone(),
+                Character {
+                    name: p.name.clone(),
+                    text: p.text.clone(),
+                },
+            )
+        })
         .collect()
 }
 
@@ -152,7 +166,11 @@ fn apply_characters(s: &mut Settings, mut new: BTreeMap<String, Character>) {
         p.id = local;
         true
     });
-    s.prompts.extend(new.into_iter().map(|(id, c)| Prompt { id, name: c.name, text: c.text }));
+    s.prompts.extend(new.into_iter().map(|(id, c)| Prompt {
+        id,
+        name: c.name,
+        text: c.text,
+    }));
 }
 
 fn live<T: Clone>(rows: &Rows<T>) -> BTreeMap<String, T> {
@@ -165,11 +183,17 @@ fn live<T: Clone>(rows: &Rows<T>) -> BTreeMap<String, T> {
 // line and adds its replacement. Two independent rewrites retain both new
 // formulations instead of dropping one silently.
 fn facts(source: &str) -> BTreeMap<String, String> {
-    source.lines().map(|s| (fingerprint(s.as_bytes()), s.to_owned())).collect()
+    source
+        .lines()
+        .map(|s| (fingerprint(s.as_bytes()), s.to_owned()))
+        .collect()
 }
 
-fn ordered(source: &str, mut next: BTreeMap<String, String>) -> String {
-    let mut lines: Vec<_> = source.lines().filter_map(|s| next.remove(&fingerprint(s.as_bytes()))).collect();
+pub(super) fn ordered(source: &str, mut next: BTreeMap<String, String>) -> String {
+    let mut lines: Vec<_> = source
+        .lines()
+        .filter_map(|s| next.remove(&fingerprint(s.as_bytes())))
+        .collect();
     lines.extend(next.into_values());
     lines.join("\n")
 }
@@ -185,25 +209,34 @@ impl Data {
     fn validate(&self, allow: Flags) -> io::Result<()> {
         if (!allow.facts && !self.facts.is_empty())
             || (!allow.characters && !self.characters.is_empty())
-            || self.facts.len() > MAX_RECORDS || self.characters.len() > MAX_RECORDS
+            || self.facts.len() > MAX_RECORDS
+            || self.characters.len() > MAX_RECORDS
         {
             return Err(invalid());
         }
         for (key, item) in &self.facts {
-            if key.len() != 32 || !key.bytes().all(|c| c.is_ascii_hexdigit())
+            if key.len() != 32
+                || !key.bytes().all(|c| c.is_ascii_hexdigit())
                 || item.value.as_ref().is_some_and(|s| {
-                    s.is_empty() || s.contains(['\r', '\n']) || s.chars().count() > 20000
-                        || profile_lines(s) != *s || fingerprint(s.as_bytes()) != *key
+                    s.is_empty()
+                        || s.contains(['\r', '\n'])
+                        || s.chars().count() > 20000
+                        || profile_lines(s) != *s
+                        || fingerprint(s.as_bytes()) != *key
                 })
             {
                 return Err(invalid());
             }
         }
         for (key, item) in &self.characters {
-            if !custom(key) || item.value.as_ref().is_some_and(|c| {
-                c.name.trim().is_empty() || c.name.chars().count() > 80
-                    || c.text.trim().is_empty() || c.text.len() > 20000
-            }) {
+            if !custom(key)
+                || item.value.as_ref().is_some_and(|c| {
+                    c.name.trim().is_empty()
+                        || c.name.chars().count() > 80
+                        || c.text.trim().is_empty()
+                        || c.text.len() > 20000
+                })
+            {
                 return Err(invalid());
             }
         }
@@ -222,14 +255,24 @@ pub(super) struct Replica {
 
 impl Replica {
     fn path(&self, kind: &str) -> PathBuf {
-        let scope = if kind == "facts" { self.share.scope.as_deref().unwrap_or("") } else { "" };
+        let scope = if kind == "facts" {
+            self.share.scope.as_deref().unwrap_or("")
+        } else {
+            ""
+        };
         let key = format!("{}:{kind}:{scope}", self.share.peer.id);
-        self.dir.join("speaker-sync").join(format!("{}.json", fingerprint(key.as_bytes())))
+        self.dir
+            .join("speaker-sync")
+            .join(format!("{}.json", fingerprint(key.as_bytes())))
     }
 
     fn memory(&self) -> io::Result<Arc<Memory>> {
         let scope = self.share.scope.as_deref().ok_or_else(invalid)?;
-        Ok(self.memory.as_ref().ok_or_else(invalid)?.scoped((!scope.is_empty()).then_some(scope)))
+        Ok(self
+            .memory
+            .as_ref()
+            .ok_or_else(invalid)?
+            .scoped((!scope.is_empty()).then_some(scope)))
     }
 
     pub fn allowed(&self) -> Flags {
@@ -248,7 +291,11 @@ impl Replica {
             data.facts = observe(&self.path("facts"), self.side, facts(&source))?;
         }
         if allow.characters {
-            data.characters = observe(&self.path("characters"), self.side, self.store.with(characters))?;
+            data.characters = observe(
+                &self.path("characters"),
+                self.side,
+                self.store.with(characters),
+            )?;
         }
         data.validate(allow)?;
         Ok(data)
@@ -263,6 +310,10 @@ impl Replica {
             facts: merge(&local.facts, remote.facts),
             characters: merge(&local.characters, remote.characters),
         };
+        self.commit(allow, local, merged, true)
+    }
+
+    fn commit(&self, allow: Flags, local: Data, merged: Data, pair: bool) -> io::Result<()> {
         if serde_json::to_vec(&merged)?.len() > MAX_BYTES {
             return Err(invalid());
         }
@@ -277,9 +328,13 @@ impl Replica {
             }
             let next = ordered(&source, live(&merged.facts));
             if next != source {
-                memory.copy_profile(Some(&source), &next).map_err(|_| invalid())?;
+                memory
+                    .copy_profile(Some(&source), &next)
+                    .map_err(|_| invalid())?;
             }
+            if pair {
             persist(&self.path("facts"), &index(&merged.facts)?)?;
+        }
         }
         if local.characters != merged.characters {
             let before = live(&local.characters);
@@ -293,8 +348,65 @@ impl Replica {
                     Ok(())
                 })?;
             }
+            if pair {
             persist(&self.path("characters"), &index(&merged.characters)?)?;
         }
+        }
         Ok(())
+    }
+
+    // V2 использует те же правила проверки и записи. Версии хранятся
+    // отдельно для всей группы, V1 сохраняет старый индекс каждой пары.
+    pub fn values(&self, flags: Flags) -> io::Result<super::versions::Values> {
+        if self.allowed().intersection(flags) != flags {
+            return Err(invalid());
+        }
+        if flags.facts {
+            Ok(facts(&self.memory()?.facts())
+                .into_iter()
+                .map(|(key, line)| (key, serde_json::Value::String(line)))
+                .collect())
+        } else {
+            self.store
+                .with(characters)
+                .into_iter()
+                .map(|(key, c)| Ok((key, serde_json::to_value(c)?)))
+                .collect()
+        }
+    }
+
+    pub fn commit_values(
+        &self,
+        flags: Flags,
+        before: super::versions::Values,
+        next: super::versions::Values,
+    ) -> io::Result<()> {
+        if self.allowed().intersection(flags) != flags {
+            return Err(invalid());
+        }
+        let decode = |rows: super::versions::Values| -> io::Result<Data> {
+            let mut data = Data::default();
+            for (key, value) in rows {
+                if flags.facts {
+                    data.facts.insert(
+                        key,
+                        Record {
+                            v: [0; 2],
+                            value: Some(serde_json::from_value(value)?),
+                        },
+                    );
+                } else {
+                    data.characters.insert(
+                        key,
+                        Record {
+                            v: [0; 2],
+                            value: Some(serde_json::from_value(value)?),
+                        },
+                    );
+                }
+            }
+            Ok(data)
+        };
+        self.commit(flags, decode(before)?, decode(next)?, false)
     }
 }
